@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.2"
+SCRIPT_VERSION="1.5"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -25,9 +25,6 @@ DIR_SERVICES="/etc/systemd/system"
 DIR_BHTTP="/etc/dealer-adm/bhttp"
 BHTTP_BIN="/usr/local/bin/bhttp-server"
 CONFIG_BHTTP_DB="$DIR_BHTTP/ports.db"
-DIR_HCR="/etc/dealer-adm/hcr"
-HCR_BIN="/usr/local/bin/hcr-server"
-CONFIG_HCR_DB="/etc/dealer-adm/public_ports_hcr.db"
 
 # Crear directorios del sistema y otorgar permisos full
 mkdir -p $DIR_SCRIPTS
@@ -35,9 +32,7 @@ mkdir -p $DIR_SCRIPTS/userDIR
 mkdir -p $DIR_SCRIPTS/resellers
 mkdir -p $DIR_SCRIPTS/scripts
 mkdir -p $DIR_BHTTP
-mkdir -p $DIR_HCR
 touch $CONFIG_BHTTP_DB
-touch $CONFIG_HCR_DB
 
 chmod -R 777 $DIR_SCRIPTS
 
@@ -48,6 +43,14 @@ chmod +x /etc/dealer-adm/scripts/zivpn_manager.sh 2>/dev/null
 
 # Cargar funciones de ZIVPN en silencio sin imprimir mensajes al iniciar
 [ -f /etc/dealer-adm/scripts/zivpn_manager.sh ] && source /etc/dealer-adm/scripts/zivpn_manager.sh >/dev/null 2>&1
+
+if ! declare -f sincronizar_usuarios_zivpn >/dev/null 2>&1; then
+    sincronizar_usuarios_zivpn() {
+        if [ -f /etc/dealer-adm/scripts/zivpn_manager.sh ] && [ -f /etc/zivpn/passwords.db ]; then
+            bash /etc/dealer-adm/scripts/zivpn_manager.sh rebuild_zivpn_json >/dev/null 2>&1 || true
+        fi
+    }
+fi
 
 # ==========================================
 # CONFIGURAR CHECKUSER Y BANNER PAM OFICIAL
@@ -97,12 +100,12 @@ PASS="$2"
 [ -z "$USER" ] || [ -z "$PASS" ] && exit 1
 [ ! -f /etc/hysteria/config.json ] && exit 0
 
-python3 -c "
-import json, os
+python3 - "$USER" "$PASS" << 'PYEOF'
+import json, os, sys
 
 p = '/etc/hysteria/config.json'
-u = '$USER'
-pwd = '$PASS'
+u = sys.argv[1]
+pwd = sys.argv[2]
 
 if os.path.exists(p):
     try:
@@ -122,7 +125,7 @@ if os.path.exists(p):
                 json.dump(c, f, indent=2)
     except Exception:
         pass
-"
+PYEOF
 
 systemctl restart hysteria-server >/dev/null 2>&1
 EOF
@@ -169,8 +172,9 @@ configurar_red_udp_global() {
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables-persistent netfilter-persistent >/dev/null 2>&1
     fi
 
-    iptables -t nat -F PREROUTING 2>/dev/null
-    iptables -t nat -A PREROUTING -p udp --dport 6000:19999 -j REDIRECT --to-port 5667 2>/dev/null
+    if ! iptables -t nat -C PREROUTING -p udp --dport 6000:19999 -j REDIRECT --to-port 5667 2>/dev/null; then
+        iptables -t nat -A PREROUTING -p udp --dport 6000:19999 -j REDIRECT --to-port 5667 2>/dev/null
+    fi
 
     if command -v netfilter-persistent &>/dev/null; then
         netfilter-persistent save >/dev/null 2>&1
@@ -217,7 +221,6 @@ CONFIG_FILE = "/etc/dealer-adm/multiport.json"
 
 DEFAULT_ROUTES = {
     "bhttp": "127.0.0.1:10090",
-    "hcr": "127.0.0.1:10095",
     "ws": "127.0.0.1:10081",
     "v2ray": "127.0.0.1:10080",
     "v2ray_path": "/v2ray",
@@ -250,18 +253,15 @@ def detect_target(peek_data: bytes, routes: dict) -> tuple:
     if first_byte in (0, 1, 2, 3, 4):
         return parse_host_port(routes["bhttp"])
 
-    # 2. SSH Directo
+    # 2. SSH Directo o HCR puro
     if peek_data.startswith(b"SSH-"):
         return parse_host_port(routes["ssh"])
 
-    # 3. Inspeccion de cabeceras HTTP / WebSocket / Payload / V2Ray / BHTTP / HCR
+    # 3. Inspeccion de cabeceras HTTP / WebSocket / Payload / V2Ray / BHTTP Upgrade
     header_lower = peek_data.lower()
 
     if b"bhttp" in header_lower or b"bhp1" in header_lower:
         return parse_host_port(routes["bhttp"])
-
-    if b"hcr" in header_lower:
-        return parse_host_port(routes["hcr"])
 
     v2_path = routes.get("v2ray_path", "/v2ray").encode("utf-8", errors="ignore").lower()
     if v2_path and v2_path in header_lower:
@@ -271,7 +271,7 @@ def detect_target(peek_data: bytes, routes: dict) -> tuple:
     if any(v in header_lower for v in http_verbs):
         return parse_host_port(routes["ws"])
 
-    # Respaldo por defecto hacia OpenSSH
+    # Respaldo por defecto hacia OpenSSH / HCR
     return parse_host_port(routes["ssh"])
 
 def pipe(client: socket.socket, target: socket.socket):
@@ -343,24 +343,12 @@ PYEOF
         cat > /etc/dealer-adm/multiport.json << 'EOF'
 {
   "bhttp": "127.0.0.1:10090",
-  "hcr": "127.0.0.1:10095",
   "ws": "127.0.0.1:10081",
   "v2ray": "127.0.0.1:10080",
   "v2ray_path": "/v2ray",
   "ssh": "127.0.0.1:22"
 }
 EOF
-    else
-        python3 -c '
-import json
-p = "/etc/dealer-adm/multiport.json"
-try:
-    with open(p, "r") as f: d = json.load(f)
-    if "hcr" not in d:
-        d["hcr"] = "127.0.0.1:10095"
-        with open(p, "w") as f: json.dump(d, f, indent=2)
-except Exception: pass
-' 2>/dev/null
     fi
 }
 
@@ -370,16 +358,13 @@ activar_puerto_compartido() {
     local PPORT=$(echo "$2" | tr -dc '0-9')
     [ -z "$PPORT" ] && return 1
 
-    # Guardar puerto visible para este protocolo
     local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
     touch "$DB_PROTO"
     grep -q "^${PPORT}$" "$DB_PROTO" || echo "${PPORT}" >> "$DB_PROTO"
 
-    # Detener cualquier servicio antiguo individual en ese puerto
-    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
-    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
+    systemctl stop "bhttp-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
+    systemctl disable "bhttp-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
 
-    # Levantar el enrutador multipuerto en 0.0.0.0:PPORT si no esta activo
     if ! systemctl is-active --quiet "dealer-multi-${PPORT}" 2>/dev/null; then
         cat > "/etc/systemd/system/dealer-multi-${PPORT}.service" << EOF
 [Unit]
@@ -422,8 +407,16 @@ eliminar_puerto_compartido() {
         mv "${DB_PROTO}.tmp" "$DB_PROTO"
     fi
 
-    # Verificar si algun otro protocolo sigue usando ese puerto
-    if ! grep -qx "$PPORT" /etc/dealer-adm/public_ports_*.db 2>/dev/null; then
+    local STILL_USED=0
+    for f in /etc/dealer-adm/public_ports_*.db; do
+        [ -f "$f" ] || continue
+        if grep -qx "$PPORT" "$f" 2>/dev/null; then
+            STILL_USED=1
+            break
+        fi
+    done
+
+    if [ "$STILL_USED" -eq 0 ]; then
         systemctl stop "dealer-multi-${PPORT}" 2>/dev/null || true
         systemctl disable "dealer-multi-${PPORT}" 2>/dev/null || true
         rm -f "/etc/systemd/system/dealer-multi-${PPORT}.service"
@@ -1197,7 +1190,6 @@ PYEOF
     sed -i 's/\r$//' "$BHTTP_BIN"
     chmod +x "$BHTTP_BIN"
 
-    # Servicio interno oculto en 127.0.0.1:10090
     cat > "$DIR_SERVICES/bhttp-internal.service" << EOF
 [Unit]
 Description=BHTTP Internal Engine
@@ -1218,7 +1210,6 @@ EOF
     systemctl enable bhttp-internal >/dev/null 2>&1
     systemctl restart bhttp-internal >/dev/null 2>&1
 
-    # Activar el puerto publico elegido en modo compatible multipuerto
     activar_puerto_compartido "bhttp" "$PUB_PORT"
 
     echo -e "\n${G}[OK] BHTTP instalado y activo en puerto público ${PUB_PORT}.${NC}"
@@ -1399,321 +1390,6 @@ menu_bhttp() {
             8) bhttp_reiniciar_todos ;;
             9) bhttp_ver_logs ;;
             10) bhttp_desinstalar_todo ;;
-            0) break ;;
-            *) echo -e "\n${R}Opción inválida.${NC}"; sleep 1 ;;
-        esac
-    done
-}
-
-# ══════════════════════════════════════════════════════════════════════
-#   MÓDULO HCR (DEALER VPN - PUERTO INTERNO INVISIBLE 10095)
-# ══════════════════════════════════════════════════════════════════════
-
-hcr_instalar_binario() {
-    clear
-    echo -e "${Y}INSTALAR MOTOR HCR (DEALER VPN)${NC}\n"
-    read -p "Digita el puerto público para HCR (ej. 80, 90, 8080): " PUB_PORT
-    PUB_PORT=$(echo "$PUB_PORT" | tr -dc '0-9')
-    [ -z "$PUB_PORT" ] && return
-
-    echo -e "\n${C}Optimizando kernel e instalando motor HCR...${NC}"
-    bhttp_optimizar_kernel
-
-    mkdir -p "$DIR_HCR"
-    touch "$CONFIG_HCR_DB"
-
-    # Crear relay HTTP/HCR interno hacia SSH (127.0.0.1:22)
-    cat > "$HCR_BIN" << 'PYEOF'
-#!/usr/bin/env python3
-import socket
-import threading
-import select
-import argparse
-
-def pipe(client: socket.socket, target: socket.socket):
-    sockets = [client, target]
-    try:
-        while True:
-            r, _, _ = select.select(sockets, [], [], 180)
-            if not r:
-                break
-            for s in r:
-                data = s.recv(65536)
-                if not data:
-                    return
-                if s is client:
-                    target.sendall(data)
-                else:
-                    client.sendall(data)
-    except Exception:
-        pass
-    finally:
-        try: client.close()
-        except Exception: pass
-        try: target.close()
-        except Exception: pass
-
-def handle_client(conn: socket.socket, backend_host: str, backend_port: int):
-    try:
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        peek = conn.recv(4096, socket.MSG_PEEK)
-        if not peek:
-            conn.close()
-            return
-
-        # Si el cliente envía una solicitud HTTP/HCR upgrade, respondemos 101/200
-        if not peek.startswith(b"SSH-"):
-            buf = b""
-            conn.settimeout(5.0)
-            while b"\r\n\r\n" not in buf and len(buf) < 8192:
-                chunk = conn.recv(1024)
-                if not chunk:
-                    break
-                buf += chunk
-            conn.settimeout(None)
-            conn.sendall(
-                b"HTTP/1.1 101 HCR Switching Protocols\r\n"
-                b"Upgrade: websocket\r\n"
-                b"Connection: Upgrade\r\n"
-                b"\r\n"
-            )
-
-        target = socket.create_connection((backend_host, backend_port), timeout=10)
-        target.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        target.settimeout(None)
-        pipe(conn, target)
-    except Exception:
-        try: conn.close()
-        except Exception: pass
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, required=True)
-    ap.add_argument("--backend-host", default="127.0.0.1")
-    ap.add_argument("--backend-port", type=int, default=22)
-    args = ap.parse_args()
-
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind((args.host, args.port))
-    srv.listen(4096)
-    while True:
-        try:
-            conn, _ = srv.accept()
-            threading.Thread(target=handle_client, args=(conn, args.backend_host, args.backend_port), daemon=True).start()
-        except Exception:
-            pass
-
-if __name__ == "__main__":
-    main()
-PYEOF
-
-    sed -i 's/\r$//' "$HCR_BIN"
-    chmod +x "$HCR_BIN"
-
-    # Servicio interno oculto en 127.0.0.1:10095
-    cat > "$DIR_SERVICES/hcr-internal.service" << EOF
-[Unit]
-Description=HCR Internal Engine
-After=network.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=/usr/bin/python3 -O $HCR_BIN --host 127.0.0.1 --port 10095 --backend-host 127.0.0.1 --backend-port 22
-Restart=always
-RestartSec=2
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload
-    systemctl enable hcr-internal >/dev/null 2>&1
-    systemctl restart hcr-internal >/dev/null 2>&1
-
-    # Activar el puerto publico elegido en modo compatible multipuerto
-    activar_puerto_compartido "hcr" "$PUB_PORT"
-
-    echo -e "\n${G}[OK] HCR instalado y activo en puerto público ${PUB_PORT}.${NC}"
-    sleep 2
-}
-
-hcr_agregar_puerto() {
-    clear
-    echo -e "${Y}AGREGAR PUERTO HCR (DEALER VPN)${NC}\n"
-    read -p "Digita el puerto público para HCR (ej. 90, 8080, 8880): " L_PORT
-    L_PORT=$(echo "$L_PORT" | tr -dc '0-9')
-    [ -z "$L_PORT" ] && return
-
-    if ! systemctl is-active --quiet hcr-internal 2>/dev/null; then
-        echo -e "\n${R}[!] Primero instala el motor HCR con la opción [1].${NC}"
-        sleep 2
-        return
-    fi
-
-    activar_puerto_compartido "hcr" "$L_PORT"
-    echo -e "\n${G}[OK] Puerto HCR ${L_PORT} activo y compatible con los demás protocolos.${NC}"
-    sleep 2
-}
-
-hcr_listar_puertos() {
-    clear
-    echo -e "${Y}Puertos Públicos HCR Activos:${NC}\n"
-    if [ ! -s "$CONFIG_HCR_DB" ]; then
-        echo -e "  ${R}No hay puertos configurados.${NC}"
-    else
-        while read -r L_PORT; do
-            [ -z "$L_PORT" ] && continue
-            if systemctl is-active --quiet "dealer-multi-$L_PORT" 2>/dev/null; then
-                STATUS="${G}[ACTIVO]${NC}"
-            else
-                STATUS="${R}[INACTIVO]${NC}"
-            fi
-            echo -e "  Puerto HCR: ${W}$L_PORT${NC} $STATUS"
-        done < "$CONFIG_HCR_DB"
-    fi
-    echo ""
-    read -p "  Presiona ENTER para continuar..."
-}
-
-hcr_reiniciar_puerto() {
-    clear
-    read -p "Digita el puerto a reiniciar: " P
-    P=$(echo "$P" | tr -dc '0-9')
-    [ -z "$P" ] && return
-    systemctl restart hcr-internal 2>/dev/null
-    if [ -f "$DIR_SERVICES/dealer-multi-$P.service" ]; then
-        bhttp_abrir_firewall "$P"
-        systemctl restart "dealer-multi-$P"
-        echo -e "${G}Puerto HCR $P reiniciado con éxito.${NC}"
-    else
-        echo -e "${R}El puerto $P no está configurado.${NC}"
-    fi
-    sleep 2
-}
-
-hcr_eliminar_puerto() {
-    clear
-    read -p "Digita el puerto a eliminar: " P
-    P=$(echo "$P" | tr -dc '0-9')
-    [ -z "$P" ] && return
-    eliminar_puerto_compartido "hcr" "$P"
-    echo -e "${G}Puerto HCR $P eliminado correctamente.${NC}"
-    sleep 2
-}
-
-hcr_detener_todos() {
-    clear
-    systemctl stop hcr-internal 2>/dev/null
-    echo -e "${Y}Motor HCR detenido.${NC}"
-    sleep 2
-}
-
-hcr_datos_http_custom() {
-    clear
-    SRV_IP=$(curl -s -4 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
-    PORTS=$(paste -sd "," "$CONFIG_HCR_DB" 2>/dev/null)
-    echo -e "${Y}DATOS DE CONEXIÓN HCR (DEALER VPN)${NC}\n"
-    echo -e "  ${W}IP del Servidor:${NC} ${G}$SRV_IP${NC}"
-    echo -e "  ${W}Puertos Activos:${NC} ${C}${PORTS:-Ninguno}${NC}"
-    echo -e "  ${W}Compatibilidad:${NC}  Multiprotocolo simultáneo activo"
-    echo -e "  ${W}Autenticación:${NC}   Cualquier usuario SSH de tu sistema"
-    echo ""
-    read -p "  Presiona ENTER para continuar..."
-}
-
-hcr_reiniciar_todos() {
-    clear
-    systemctl restart hcr-internal 2>/dev/null
-    if [ -s "$CONFIG_HCR_DB" ]; then
-        while read -r L_PORT; do
-            [ -n "$L_PORT" ] && systemctl restart "dealer-multi-$L_PORT" 2>/dev/null
-        done < "$CONFIG_HCR_DB"
-    fi
-    echo -e "${G}Todos los puertos HCR han sido reiniciados.${NC}"
-    sleep 2
-}
-
-hcr_ver_logs() {
-    clear
-    journalctl -u hcr-internal -n 40 --no-pager
-    echo ""
-    read -p "  Presiona ENTER para volver..."
-}
-
-hcr_desinstalar_todo() {
-    clear
-    read -p "¿Estás seguro de desinstalar todo HCR? (si/no): " CONFIRM
-    [ "$CONFIRM" != "si" ] && return
-
-    if [ -s "$CONFIG_HCR_DB" ]; then
-        while read -r L_PORT; do
-            [ -n "$L_PORT" ] && eliminar_puerto_compartido "hcr" "$L_PORT"
-        done < "$CONFIG_HCR_DB"
-    fi
-
-    systemctl stop hcr-internal 2>/dev/null
-    systemctl disable hcr-internal 2>/dev/null
-    rm -f "$DIR_SERVICES/hcr-internal.service"
-    systemctl daemon-reload
-    rm -f "$HCR_BIN"
-    rm -f "$CONFIG_HCR_DB"
-    echo -e "${G}HCR desinstalado por completo.${NC}"
-    sleep 2
-}
-
-menu_hcr() {
-    while true; do
-        clear
-        ACTIVOS=0
-        PUERTOS=""
-        if systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ]; then
-            while read -r L_PORT; do
-                [ -z "$L_PORT" ] && continue
-                if systemctl is-active --quiet "dealer-multi-$L_PORT" 2>/dev/null; then
-                    ((ACTIVOS++))
-                    [ -z "$PUERTOS" ] && PUERTOS="$L_PORT" || PUERTOS="$PUERTOS,$L_PORT"
-                fi
-            done < "$CONFIG_HCR_DB"
-        fi
-        [ -z "$PUERTOS" ] && PUERTOS="Ninguno"
-
-        echo -e "\033[0;33m╔═══════════════════════════════════════════════════════════════════════╗\033[0m"
-        echo -e "\033[0;33m║\033[0m      \033[43;30m PANEL DE GESTIÓN HCR OFICIAL \033[0m                     \033[0;33m║\033[0m"
-        echo -e "\033[0;33m╚═══════════════════════════════════════════════════════════════════════╝\033[0m"
-        echo ""
-        echo -e "       \033[1;97mEstado [OK]:\033[0m \033[1;97m${ACTIVOS} activo(s)\033[0m"
-        echo -e "       \033[1;97mPuerto(s):\033[0m   \033[1;97m${PUERTOS}\033[0m"
-        echo ""
-        echo -e "\033[0;33m╞═══════════════════════════════════════════════════════════════════════╡\033[0m"
-        echo -e " \033[1;97m[1]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mInstalar / Re-instalar motor HCR\033[0m"
-        echo -e " \033[1;97m[2]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mAgregar nuevo puerto público HCR\033[0m"
-        echo -e " \033[1;97m[3]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mListar puertos activos\033[0m"
-        echo -e " \033[1;97m[4]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mReiniciar puerto específico\033[0m"
-        echo -e " \033[1;97m[5]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mEliminar un puerto\033[0m"
-        echo -e " \033[1;97m[6]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mDetener motor HCR\033[0m"
-        echo -e " \033[1;97m[7]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mConfiguración y datos Dealer VPN\033[0m"
-        echo -e " \033[1;97m[8]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mReiniciar todos los puertos\033[0m"
-        echo -e " \033[1;97m[9]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mVer logs del motor\033[0m"
-        echo -e "\033[0;33m╞═══════════════════════════════════════════════════════════════════════╡\033[0m"
-        echo -e " \033[1;97m[10]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mDesinstalar TODO\033[0m"
-        echo -e " \033[1;97m[0]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mVolver al menú principal\033[0m"
-        echo -e "\033[0;33m╚═══════════════════════════════════════════════════════════════════════╝\033[0m"
-        echo ""
-        read -p " Selecciona una opción: " H_OPT
-        case $H_OPT in
-            1) hcr_instalar_binario ;;
-            2) hcr_agregar_puerto ;;
-            3) hcr_listar_puertos ;;
-            4) hcr_reiniciar_puerto ;;
-            5) hcr_eliminar_puerto ;;
-            6) hcr_detener_todos ;;
-            7) hcr_datos_http_custom ;;
-            8) hcr_reiniciar_todos ;;
-            9) hcr_ver_logs ;;
-            10) hcr_desinstalar_todo ;;
             0) break ;;
             *) echo -e "\n${R}Opción inválida.${NC}"; sleep 1 ;;
         esac
@@ -2077,7 +1753,6 @@ menu_ssl() {
 
                 echo "$SSL_PORT" > /etc/dealer-adm/ssl_port
 
-                # Asegurar que exista al menos un puerto multipuerto interno o usar 80
                 TARGET_MULTI=$(head -n 1 /etc/dealer-adm/multiport_ports.db 2>/dev/null)
                 if [ -z "$TARGET_MULTI" ]; then
                     activar_puerto_compartido "ssl" "80"
@@ -2141,15 +1816,12 @@ menu_v2ray() {
                 bash <(curl -s https://raw.githubusercontent.com/v2fly/fhs-install-v2ray/master/install-release.sh) > /dev/null 2>&1
                 echo -e "  ${C}Obteniendo certificado SSL...${NC}"
                 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq certbot > /dev/null 2>&1
-                systemctl stop dealer-multi-80 2>/dev/null || true
-                pkill -f "python3.*:80" 2>/dev/null; sleep 1
+                systemctl stop "dealer-multi-${V2_PUB_PORT}" 2>/dev/null || true
                 certbot certonly --standalone -d $DOMAIN --non-interactive --agree-tos -m $EMAIL
-                systemctl start dealer-multi-80 2>/dev/null || true
                 chmod 755 /etc/letsencrypt/live/ /etc/letsencrypt/archive/ 2>/dev/null
                 chmod 644 /etc/letsencrypt/live/$DOMAIN/*.pem 2>/dev/null
                 chmod 644 /etc/letsencrypt/archive/$DOMAIN/*.pem 2>/dev/null
 
-                # Inbound interno invisible en 127.0.0.1:10080
                 cat > /usr/local/etc/v2ray/config.json << EOF
 {
   "log": { "loglevel": "warning" },
@@ -2598,13 +2270,6 @@ EOF
         B_P=$(paste -sd "," "$CONFIG_BHTTP_DB")
         echo -e "  ${C}BHTTP (Puerto ${B_P}):${NC}"
         echo -e "  ${W}$SERVER_IP:${B_P}@$USR_NAME:$USR_PASS${NC}"
-        echo ""
-    fi
-
-    if systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ]; then
-        H_P=$(paste -sd "," "$CONFIG_HCR_DB")
-        echo -e "  ${C}HCR (Puerto ${H_P}):${NC}"
-        echo -e "  ${W}$SERVER_IP:${H_P}@$USR_NAME:$USR_PASS${NC}"
         echo ""
     fi
 
@@ -3307,7 +2972,7 @@ eliminar_usuario() {
         fi
 
         if [ -f /etc/zivpn/passwords.db ]; then
-            sed -i "/^$USER|/d" /etc/zivpn/passwords.db
+            sed -i "/^${DEL_USR}|/d" /etc/zivpn/passwords.db
             if [ -f /etc/dealer-adm/scripts/zivpn_manager.sh ]; then
                 bash /etc/dealer-adm/scripts/zivpn_manager.sh rebuild >/dev/null 2>&1
             fi
@@ -3826,14 +3491,14 @@ desinstalar_script() {
     echo -e "  - Comando menu"
     echo -e "  - MOTD del servidor"
     echo -e "  - Archivos de configuracion"
-    echo -e "  - Servicios instalados (WS, BadVPN, BHTTP, HCR, Multipuerto, etc)"
+    echo -e "  - Servicios instalados (WS, BadVPN, BHTTP, Multipuerto, etc)"
     echo -e "  - Auto Menú"
     echo ""
     read -p "  Confirmar (si/no): " CONFIRM
     [ "$CONFIRM" != "si" ] && echo -e "  ${Y}Cancelado${NC}" && sleep 1 && return
 
     echo -e "\n  ${C}Desinstalando...${NC}"
-    for svc in ws-proxy-* badvpn-* udp-custom stunnel4 v2ray zivpn hysteria-server bhttp-* hcr-* dealer-multi-*; do
+    for svc in ws-proxy-* badvpn-* udp-custom stunnel4 v2ray zivpn hysteria-server bhttp-* dealer-multi-*; do
         systemctl stop $svc 2>/dev/null
         systemctl disable $svc 2>/dev/null
         rm -f /etc/systemd/system/$svc.service
@@ -3848,7 +3513,6 @@ desinstalar_script() {
     rm -rf /etc/dealer-adm
     rm -rf $DIR_SCRIPTS
     rm -f $BHTTP_BIN
-    rm -f $HCR_BIN
 
     echo -e "  ${G}Script desinstalado correctamente${NC}"
     sleep 2
@@ -4275,6 +3939,34 @@ menu_banner_ssh() {
     done
 }
 
+menu_udp_hysteria_mod() {
+    banner; sep; echo -e "  ${Y}  UDP HYSTERIA MOD${NC}"; sep; echo ""
+    echo -e "  Servicio: $(status_service hysteria-server)"
+    echo -e "  [1] Reiniciar hysteria-server   [2] Ver config   [0] Volver"
+    read -p "  Opción: " OP
+    case "$OP" in
+        1) systemctl restart hysteria-server && echo -e "  ${G}Reiniciado${NC}"; sleep 1 ;;
+        2) cat /etc/hysteria/config.json 2>/dev/null || echo "  Sin config"; read -p "  ENTER..." ;;
+    esac
+}
+
+menu_shadowsocks() {
+    banner; sep; echo -e "  ${Y}  SHADOWSOCKS${NC}"; sep; echo ""
+    echo -e "  [1] Estado puertos 8388   [0] Volver"
+    read -p "  Opción: " OP
+    case "$OP" in
+        1) ss -tunlp | grep 8388 || echo "  Sin listeners en 8388"; read -p "  ENTER..." ;;
+    esac
+}
+
+menu_limpieza() {
+    banner; sep; echo -e "  ${Y}  LIMPIEZA Y AUTO-REINICIO${NC}"; sep; echo ""
+    sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    rm -rf /tmp/* /var/tmp/* 2>/dev/null || true
+    echo -e "  ${G}[OK] Caché y temporales limpiados.${NC}"
+    read -p "  ENTER..."
+}
+
 usuarios_v2ray_online_count() {
     banner; sep
     echo -e "  ${Y}    USUARIOS CONECTADOS A V2RAY${NC}"; sep; echo ""
@@ -4394,14 +4086,12 @@ menu_herramientas() {
         WS_ST=$(systemctl is-active --quiet ws-proxy-internal 2>/dev/null && [ -s /etc/dealer-adm/public_ports_ws.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         V2_ST=$(systemctl is-active --quiet v2ray 2>/dev/null && [ -s /etc/dealer-adm/public_ports_v2ray.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         BH_ST=$(systemctl is-active --quiet bhttp-internal 2>/dev/null && [ -s "$CONFIG_BHTTP_DB" ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
-        HC_ST=$(systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
 
         printf " ${NEON}◈${NC} ${W}WebSocket${NC}  %-12b ${NEON}◈${NC} ${W}BadVPN 7200${NC} %b\n" "$WS_ST" "$(status_service badvpn-7200)"
         printf " ${NEON}◈${NC} ${W}UDP Custom${NC} %-11b ${NEON}◈${NC} ${W}BadVPN 7300${NC} %b\n" "$(ps aux | grep -i UDP-Custom | grep -v grep | grep -q . && echo -e "${NEON}◆ ON${NC}" || echo -e "${R}◇ OFF${NC}")" "$(status_service badvpn-7300)"
         printf " ${NEON}◈${NC} ${W}SSL/TLS${NC}    %-12b ${NEON}◈${NC} ${W}V2Ray${NC}       %b\n" "$(status_service stunnel4)" "$V2_ST"
         printf " ${NEON}◈${NC} ${W}ZIVPN${NC}      %-12b ${NEON}◈${NC} ${W}SlowDNS${NC}     %b\n" "$(status_service zivpn)" "$(status_service server-sldns)"
         printf " ${NEON}◈${NC} ${W}Dropbear${NC}   %-12b ${NEON}◈${NC} ${W}BHTTP${NC}       %b\n" "$(status_service dropbear)" "$BH_ST"
-        printf " ${NEON}◈${NC} ${W}HCR${NC}        %-12b\n" "$HC_ST"
         echo ""; sep
         printf " \033[1;97m[1] %-22s [2] %s\033[0m\n" "WebSocket Python" "BadVPN UDP"
         printf " \033[1;97m[3] %-22s [4] %s\033[0m\n" "UDP Custom" "SSL/TLS Stunnel"
@@ -4410,7 +4100,7 @@ menu_herramientas() {
         printf " \033[1;97m[9] %-22s [10] %s\033[0m\n" "Anti-DDoS" "SlowDNS"
         printf " \033[1;97m[11] %-21s [12] %s\033[0m\n" "Dropbear SSH" "UDP Hysteria Mod"
         printf " \033[1;97m[13] %-21s [14] %s\033[0m\n" "Shadowsocks" "Limpieza/Auto-reinicio"
-        printf " \033[1;97m[15] %-21s [16] %s\033[0m\n" "BHTTPTUNNEL" "HCR"
+        printf " \033[1;97m[15] %-21s\033[0m\n" "BHTTPTUNNEL"
         sep
         printf " ${W}[0]${NC} Volver\n"; sep; echo ""
         read -p " Opcion: " OPT
@@ -4430,7 +4120,6 @@ menu_herramientas() {
             13) menu_shadowsocks ;;
             14) menu_limpieza ;;
             15) menu_bhttp ;;
-            16) menu_hcr ;;
             0) break ;;
             *) echo -e "  ${R}Opcion invalida${NC}"; sleep 1 ;;
         esac
@@ -4458,7 +4147,6 @@ menu_principal() {
         DB_PORT=$(cat /etc/dealer-adm/dropbear_port 2>/dev/null || echo "444")
         C1="" C2=""
 
-        # Estado WebSocket (muestra solo puertos publicos elegidos)
         if systemctl is-active --quiet ws-proxy-internal 2>/dev/null && [ -s /etc/dealer-adm/public_ports_ws.db ]; then
             WS_PORTS=$(paste -sd "," /etc/dealer-adm/public_ports_ws.db)
             [ -z "$C1" ] && C1="${NEON}◈${NC} ${W}WebSocket:${WS_PORTS}${NC} ${NEON}◆ ON${NC}" || C2="${NEON}◈${NC} ${W}WebSocket:${WS_PORTS}${NC} ${NEON}◆ ON${NC}"
@@ -4473,7 +4161,6 @@ menu_principal() {
             [ -z "$C1" ] && C1="${NEON}◈${NC} ${W}SSL/TLS:${SSL_P}${NC} ${NEON}◆ ON${NC}" || { [ -z "$C2" ] && C2="${NEON}◈${NC} ${W}SSL/TLS:${SSL_P}${NC} ${NEON}◆ ON${NC}" || { echo -e " $C1    $C2"; C1="${NEON}◈${NC} ${W}SSL/TLS:${SSL_P}${NC} ${NEON}◆ ON${NC}"; C2=""; }; }
         fi
 
-        # Estado V2Ray (muestra solo puertos publicos elegidos)
         if systemctl is-active --quiet v2ray 2>/dev/null && [ -s /etc/dealer-adm/public_ports_v2ray.db ]; then
             V2P=$(paste -sd "," /etc/dealer-adm/public_ports_v2ray.db)
             [ -n "$V2P" ] && { [ -z "$C1" ] && C1="${NEON}◈${NC} ${W}V2Ray:${V2P}${NC} ${NEON}◆ ON${NC}" || { [ -z "$C2" ] && C2="${NEON}◈${NC} ${W}V2Ray:${V2P}${NC} ${NEON}◆ ON${NC}" || { echo -e " $C1    $C2"; C1="${NEON}◈${NC} ${W}V2Ray:${V2P}${NC} ${NEON}◆ ON${NC}"; C2=""; }; }; }
@@ -4484,7 +4171,6 @@ menu_principal() {
         systemctl is-active --quiet dropbear 2>/dev/null && { [ -z "$C1" ] && C1="${NEON}◈${NC} ${W}Dropbear:${DB_PORT}${NC} ${NEON}◆ ON${NC}" || { [ -z "$C2" ] && C2="${NEON}◈${NC} ${W}Dropbear:${DB_PORT}${NC} ${NEON}◆ ON${NC}" || { echo -e " $C1    $C2"; C1="${NEON}◈${NC} ${W}Dropbear:${DB_PORT}${NC} ${NEON}◆ ON${NC}"; C2=""; }; }; }
         systemctl is-active --quiet hysteria-server 2>/dev/null && { [ -z "$C1" ] && C1="${NEON}◈${NC} ${W}HYSTERIA:36712${NC} ${NEON}◆ ON${NC}" || { [ -z "$C2" ] && C2="${NEON}◈${NC} ${W}HYSTERIA:36712${NC} ${NEON}◆ ON${NC}" || { echo -e " $C1    $C2"; C1="${NEON}◈${NC} ${W}HYSTERIA:36712${NC} ${NEON}◆ ON${NC}"; C2=""; }; }; }
         
-        # Estado BHTTP (muestra solo puertos publicos elegidos)
         if systemctl is-active --quiet bhttp-internal 2>/dev/null && [ -s "$CONFIG_BHTTP_DB" ]; then
             BHTTP_PORTS=$(paste -sd "," "$CONFIG_BHTTP_DB")
             if [ -z "$C1" ]; then
@@ -4498,20 +4184,6 @@ menu_principal() {
             fi
         fi
 
-        # Estado HCR (muestra solo puertos publicos elegidos)
-        if systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ]; then
-            HCR_PORTS=$(paste -sd "," "$CONFIG_HCR_DB")
-            if [ -z "$C1" ]; then
-                C1="${NEON}◈${NC} ${W}HCR:${HCR_PORTS}${NC} ${NEON}◆ ON${NC}"
-            elif [ -z "$C2" ]; then
-                C2="${NEON}◈${NC} ${W}HCR:${HCR_PORTS}${NC} ${NEON}◆ ON${NC}"
-            else
-                echo -e " $C1    $C2"
-                C1="${NEON}◈${NC} ${W}HCR:${HCR_PORTS}${NC} ${NEON}◆ ON${NC}"
-                C2=""
-            fi
-        fi
-
         [ -n "$C1" ] && [ -n "$C2" ] && echo -e " $C1    $C2" || { [ -n "$C1" ] && echo -e " $C1"; }
         [ -z "$C1" ] && echo -e " ${R}          Sin protocolos activos${NC}"
         sep
@@ -4521,7 +4193,7 @@ menu_principal() {
         printf " \033[1;97m❬4❭ Instalar Protocolos     ❬8❭ Telegram Bot Admin\033[0m\n"
         sep
         printf " ${Y}❬9❭ %-18s${NC} ${R}❬10❭ %s${NC}\n" "Configurar MOTD" "Desinstalar Script"
-        printf " ${Y}❬11❭ Actualizar Script${NC} ${NEON}    Version:${Y}%s ${NEON}${NC}$SCRIPT_VERSION\n"
+        printf " ${Y}❬11❭ Actualizar Script${NC} ${NEON}    Version:${Y}%s${NC}\n" "$SCRIPT_VERSION"
         
         [ -f /etc/dealer-adm/automenu ] && ST_AUTO="${NEON}◆ ON ${NC}" || ST_AUTO="${R}◇ OFF${NC}"
         printf " ${C}❬B❭ Auto Menú${NC} %b\n" "$ST_AUTO"
@@ -4557,7 +4229,3 @@ if [ "$DEALER_API_MODE" = "1" ]; then
 fi
 
 menu_principal
-
-wget -q -O /usr/local/bin/menu "https://raw.githubusercontent.com/Dealer-Dev/SCRIPT-DEALER-ADM/main/script-adm.sh"
-chmod +x /usr/local/bin/menu
-echo -e "\033[0;32mComando menu instalado\033[0m"
