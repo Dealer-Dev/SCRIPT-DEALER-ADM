@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.1"
+SCRIPT_VERSION="1.2"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -190,6 +190,86 @@ configurar_red_udp_global() {
 
 configurar_red_udp_global
 
+# ==============================================================================
+# GESTION DE PUERTOS COMPARTIDOS (MULTI-PROTOCOLO)
+# ==============================================================================
+activar_puerto_compartido() {
+    local PROTO="$1"
+    local PPORT=$(echo "$2" | tr -dc '0-9')
+    [ -z "$PPORT" ] && return 1
+
+    local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
+    mkdir -p /etc/dealer-adm
+    touch "$DB_PROTO"
+    sed -i '/^[[:space:]]*$/d' "$DB_PROTO"
+    grep -qx "${PPORT}" "$DB_PROTO" || echo "${PPORT}" >> "$DB_PROTO"
+
+    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
+    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
+
+    cat > "/etc/systemd/system/dealer-multi-${PPORT}.service" << EOF
+[Unit]
+Description=Dealer Multi-Protocol Router Port ${PPORT}
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 -O /usr/local/bin/dealer-router --port ${PPORT}
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    iptables -C INPUT -p tcp --dport "${PPORT}" -j ACCEPT 2>/dev/null || \
+    iptables -I INPUT 1 -p tcp --dport "${PPORT}" -j ACCEPT 2>/dev/null
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+        ufw allow "${PPORT}/tcp" >/dev/null 2>&1 || true
+    fi
+
+    systemctl daemon-reload
+    systemctl enable "dealer-multi-${PPORT}" >/dev/null 2>&1
+    systemctl restart "dealer-multi-${PPORT}" >/dev/null 2>&1
+
+    touch /etc/dealer-adm/multiport_ports.db
+    grep -qx "${PPORT}" /etc/dealer-adm/multiport_ports.db || echo "${PPORT}" >> /etc/dealer-adm/multiport_ports.db
+}
+
+eliminar_puerto_compartido() {
+    local PROTO="$1"
+    local PPORT=$(echo "$2" | tr -dc '0-9')
+    [ -z "$PPORT" ] && return 1
+    local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
+
+    if [ -f "$DB_PROTO" ]; then
+        grep -vx "${PPORT}" "$DB_PROTO" > "${DB_PROTO}.tmp" 2>/dev/null || true
+        mv "${DB_PROTO}.tmp" "$DB_PROTO"
+    fi
+
+    local STILL_USED=0
+    for f in /etc/dealer-adm/public_ports_*.db; do
+        [ -f "$f" ] || continue
+        if grep -qx "${PPORT}" "$f" 2>/dev/null; then
+            STILL_USED=1
+            break
+        fi
+    done
+
+    if [ "$STILL_USED" -eq 0 ]; then
+        systemctl stop "dealer-multi-${PPORT}" 2>/dev/null || true
+        systemctl disable "dealer-multi-${PPORT}" 2>/dev/null || true
+        rm -f "/etc/systemd/system/dealer-multi-${PPORT}.service"
+        if [ -f /etc/dealer-adm/multiport_ports.db ]; then
+            grep -vx "${PPORT}" /etc/dealer-adm/multiport_ports.db > /tmp/mp.tmp 2>/dev/null || true
+            mv /tmp/mp.tmp /etc/dealer-adm/multiport_ports.db
+        fi
+        systemctl daemon-reload
+    fi
+}
+
 # ======================================================================
 #   MOTOR MULTIPUERTO INVISIBLE (PERMITE COMPARTIR CUALQUIER PUERTO)
 # ======================================================================
@@ -201,19 +281,25 @@ instalar_multipuerto_auto() {
         apt-get install -y -qq python3 iproute2 iptables net-tools >/dev/null 2>&1 || true
     fi
 
-    mkdir -p /etc/dealer-adm /etc/systemd/system
+    mkdir -p /etc/dealer-adm /etc/systemd/system /usr/local/bin
     touch /etc/dealer-adm/multiport_ports.db
 
     cat > /usr/local/bin/dealer-router << 'PYEOF'
 #!/usr/bin/env python3
-import socket
-import threading
-import select
+import argparse
 import json
 import os
-import argparse
+import select
+import socket
+import threading
 
 CONFIG_FILE = "/etc/dealer-adm/multiport.json"
+PROTO_DB_MAP = {
+    "bhttp": "/etc/dealer-adm/public_ports_bhttp.db",
+    "hcr": "/etc/dealer-adm/public_ports_hcr.db",
+    "v2ray": "/etc/dealer-adm/public_ports_v2ray.db",
+    "ws": "/etc/dealer-adm/public_ports_ws.db",
+}
 
 DEFAULT_ROUTES = {
     "bhttp": "127.0.0.1:10090",
@@ -240,30 +326,33 @@ def parse_host_port(addr_str: str) -> tuple:
     host, port = addr_str.rsplit(":", 1)
     return host, int(port)
 
-def detect_target(peek_data: bytes, routes: dict) -> tuple:
-    if not peek_data:
-        return parse_host_port(routes["ssh"])
+def port_in_db(db_path: str, port: int) -> bool:
+    if not os.path.exists(db_path):
+        return False
+    try:
+        with open(db_path, "r") as f:
+            ports = {line.strip() for line in f if line.strip().isdigit()}
+        return str(port) in ports
+    except Exception:
+        return False
 
-    first_byte = peek_data[0]
+def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
+    header_lower = peek_data.lower() if peek_data else b""
 
-    # 1. Trama binaria directa BHTTP (MODE_PROBE=0 .. MODE_ACK=4)
-    if first_byte in (0, 1, 2, 3, 4):
+    # 1. Firma explícita BHTTP
+    if peek_data and (peek_data[0] in (0, 1, 2, 3, 4) or b"bhttp" in header_lower or b"bhp1" in header_lower):
         return parse_host_port(routes["bhttp"])
 
-    # 2. SSH Directo
-    if peek_data.startswith(b"SSH-"):
-        return parse_host_port(routes["ssh"])
-
-    # 3. Inspeccion de cabeceras HTTP / WebSocket / Payload / V2Ray / BHTTP / HCR
-    header_lower = peek_data.lower()
-
-    if b"bhttp" in header_lower or b"bhp1" in header_lower:
-        return parse_host_port(routes["bhttp"])
-
+    # 2. V2Ray por path
     v2_path = routes.get("v2ray_path", "/v2ray").encode("utf-8", errors="ignore").lower()
     if v2_path and v2_path in header_lower:
         return parse_host_port(routes["v2ray"])
 
+    # 3. SSH directo
+    if peek_data.startswith(b"SSH-"):
+        return parse_host_port(routes["ssh"])
+
+    # 4. Firma explícita HCR
     if (
         b"hcr" in header_lower
         or b"x-hcr" in header_lower
@@ -272,11 +361,24 @@ def detect_target(peek_data: bytes, routes: dict) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
-    http_verbs = (b"upgrade: websocket", b"x-real-host", b"get ", b"connect ", b"post ", b"head ", b"put ", b"options ")
-    if any(v in header_lower for v in http_verbs):
-        return parse_host_port(routes["ws"])
+    # 5. Enrutamiento por puerto registrado
+    is_hcr_port = port_in_db(PROTO_DB_MAP["hcr"], local_port)
+    is_ws_port = port_in_db(PROTO_DB_MAP["ws"], local_port)
+    is_bhttp_port = port_in_db(PROTO_DB_MAP["bhttp"], local_port)
 
-    # Respaldo por defecto hacia OpenSSH
+    if is_hcr_port and not is_ws_port and not is_bhttp_port:
+        return parse_host_port(routes["hcr"])
+
+    http_verbs = (
+        b"upgrade: websocket", b"x-real-host", b"get ", b"connect ",
+        b"post ", b"head ", b"put ", b"options "
+    )
+    if any(v in header_lower for v in http_verbs):
+        if is_ws_port:
+            return parse_host_port(routes["ws"])
+        if is_hcr_port:
+            return parse_host_port(routes["hcr"])
+
     return parse_host_port(routes["ssh"])
 
 def pipe(client: socket.socket, target: socket.socket):
@@ -302,7 +404,7 @@ def pipe(client: socket.socket, target: socket.socket):
         try: target.close()
         except Exception: pass
 
-def handle_connection(client: socket.socket):
+def handle_connection(client: socket.socket, local_port: int):
     try:
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         client.settimeout(5.0)
@@ -310,7 +412,7 @@ def handle_connection(client: socket.socket):
         client.settimeout(None)
 
         routes = load_routes()
-        t_host, t_port = detect_target(peek_data, routes)
+        t_host, t_port = detect_target(peek_data, routes, local_port)
 
         target = socket.create_connection((t_host, t_port), timeout=5.0)
         target.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -333,7 +435,11 @@ def main():
     while True:
         try:
             conn, _ = srv.accept()
-            threading.Thread(target=handle_connection, args=(conn,), daemon=True).start()
+            threading.Thread(
+                target=handle_connection,
+                args=(conn, args.port),
+                daemon=True,
+            ).start()
         except Exception:
             pass
 
@@ -366,71 +472,6 @@ try:
         with open(p, "w") as f: json.dump(d, f, indent=2)
 except Exception: pass
 ' 2>/dev/null
-    fi
-}
-
-# Registra y activa un puerto público compartido para cualquier protocolo
-activar_puerto_compartido() {
-    local PROTO="$1"
-    local PPORT=$(echo "$2" | tr -dc '0-9')
-    [ -z "$PPORT" ] && return 1
-
-    local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
-    touch "$DB_PROTO"
-    grep -q "^${PPORT}$" "$DB_PROTO" || echo "${PPORT}" >> "$DB_PROTO"
-
-    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
-    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
-
-    if ! systemctl is-active --quiet "dealer-multi-${PPORT}" 2>/dev/null; then
-        cat > "/etc/systemd/system/dealer-multi-${PPORT}.service" << EOF
-[Unit]
-Description=Dealer Multi-Protocol Router Port ${PPORT}
-After=network.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=/usr/bin/python3 -O /usr/local/bin/dealer-router --port ${PPORT}
-Restart=always
-RestartSec=2
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-        iptables -C INPUT -p tcp --dport "${PPORT}" -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT 1 -p tcp --dport "${PPORT}" -j ACCEPT 2>/dev/null
-        if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-            ufw allow "${PPORT}/tcp" >/dev/null 2>&1 || true
-        fi
-
-        systemctl daemon-reload
-        systemctl enable "dealer-multi-${PPORT}" >/dev/null 2>&1
-        systemctl restart "dealer-multi-${PPORT}" >/dev/null 2>&1
-    fi
-
-    grep -q "^${PPORT}$" /etc/dealer-adm/multiport_ports.db || echo "${PPORT}" >> /etc/dealer-adm/multiport_ports.db
-}
-
-# Limpia un puerto de un protocolo y apaga el router si ningun otro protocolo lo usa
-eliminar_puerto_compartido() {
-    local PROTO="$1"
-    local PPORT=$(echo "$2" | tr -dc '0-9')
-    local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
-
-    if [ -f "$DB_PROTO" ]; then
-        grep -v "^${PPORT}$" "$DB_PROTO" > "${DB_PROTO}.tmp" 2>/dev/null || true
-        mv "${DB_PROTO}.tmp" "$DB_PROTO"
-    fi
-
-    if ! grep -qx "$PPORT" /etc/dealer-adm/public_ports_*.db 2>/dev/null; then
-        systemctl stop "dealer-multi-${PPORT}" 2>/dev/null || true
-        systemctl disable "dealer-multi-${PPORT}" 2>/dev/null || true
-        rm -f "/etc/systemd/system/dealer-multi-${PPORT}.service"
-        grep -v "^${PPORT}$" /etc/dealer-adm/multiport_ports.db > /tmp/mp.tmp 2>/dev/null || true
-        mv /tmp/mp.tmp /etc/dealer-adm/multiport_ports.db 2>/dev/null || true
-        systemctl daemon-reload
     fi
 }
 
@@ -1564,12 +1605,22 @@ hcr_agregar_puerto() {
     echo -e "${Y}AGREGAR PUERTO HCR (DEALER VPN)${NC}\n"
     read -p "Digita el puerto público para HCR (ej. 90, 8080, 8880): " L_PORT
     L_PORT=$(echo "$L_PORT" | tr -dc '0-9')
-    [ -z "$L_PORT" ] && return
+    if [ -z "$L_PORT" ] || [ "$L_PORT" -lt 1 ] || [ "$L_PORT" -gt 65535 ]; then
+        echo -e "\n${R}[!] Puerto inválido.${NC}"
+        sleep 1.5
+        return
+    fi
 
     if ! systemctl is-active --quiet hcr-internal 2>/dev/null; then
         echo -e "\n${R}[!] Primero instala el motor HCR con la opción [1].${NC}"
         sleep 2
         return
+    fi
+
+    mkdir -p /etc/dealer-adm
+    touch "$CONFIG_HCR_DB"
+    if grep -qx "$L_PORT" "$CONFIG_HCR_DB" 2>/dev/null; then
+        echo -e "\n${Y}[!] El puerto HCR ${L_PORT} ya está registrado; re-sincronizando router...${NC}"
     fi
 
     activar_puerto_compartido "hcr" "$L_PORT"
@@ -1583,7 +1634,7 @@ hcr_listar_puertos() {
     if [ ! -s "$CONFIG_HCR_DB" ]; then
         echo -e "  ${R}No hay puertos configurados.${NC}"
     else
-        while read -r L_PORT; do
+        sort -u "$CONFIG_HCR_DB" | while read -r L_PORT; do
             [ -z "$L_PORT" ] && continue
             if systemctl is-active --quiet "dealer-multi-$L_PORT" 2>/dev/null; then
                 STATUS="${G}[ACTIVO]${NC}"
@@ -1591,7 +1642,7 @@ hcr_listar_puertos() {
                 STATUS="${R}[INACTIVO]${NC}"
             fi
             echo -e "  Puerto HCR: ${W}$L_PORT${NC} $STATUS"
-        done < "$CONFIG_HCR_DB"
+        done
     fi
     echo ""
     read -p "  Presiona ENTER para continuar..."
