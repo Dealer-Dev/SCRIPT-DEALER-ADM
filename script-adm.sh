@@ -195,7 +195,8 @@ configurar_red_udp_global
 # ==============================================================================
 activar_puerto_compartido() {
     local PROTO="$1"
-    local PPORT=$(echo "$2" | tr -dc '0-9')
+    local PPORT
+    PPORT=$(echo "$2" | tr -dc '0-9')
     [ -z "$PPORT" ] && return 1
 
     local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
@@ -204,8 +205,8 @@ activar_puerto_compartido() {
     sed -i '/^[[:space:]]*$/d' "$DB_PROTO"
     grep -qx "${PPORT}" "$DB_PROTO" || echo "${PPORT}" >> "$DB_PROTO"
 
-    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
-    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" 2>/dev/null || true
+    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
+    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
 
     cat > "/etc/systemd/system/dealer-multi-${PPORT}.service" << EOF
 [Unit]
@@ -240,13 +241,16 @@ EOF
 
 eliminar_puerto_compartido() {
     local PROTO="$1"
-    local PPORT=$(echo "$2" | tr -dc '0-9')
+    local PPORT
+    PPORT=$(echo "$2" | tr -dc '0-9')
     [ -z "$PPORT" ] && return 1
     local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
 
     if [ -f "$DB_PROTO" ]; then
-        grep -vx "${PPORT}" "$DB_PROTO" > "${DB_PROTO}.tmp" 2>/dev/null || true
-        mv "${DB_PROTO}.tmp" "$DB_PROTO"
+        local TMP_DB
+        TMP_DB=$(mktemp)
+        grep -vx "${PPORT}" "$DB_PROTO" > "$TMP_DB" 2>/dev/null || true
+        mv "$TMP_DB" "$DB_PROTO"
     fi
 
     local STILL_USED=0
@@ -263,8 +267,10 @@ eliminar_puerto_compartido() {
         systemctl disable "dealer-multi-${PPORT}" 2>/dev/null || true
         rm -f "/etc/systemd/system/dealer-multi-${PPORT}.service"
         if [ -f /etc/dealer-adm/multiport_ports.db ]; then
-            grep -vx "${PPORT}" /etc/dealer-adm/multiport_ports.db > /tmp/mp.tmp 2>/dev/null || true
-            mv /tmp/mp.tmp /etc/dealer-adm/multiport_ports.db
+            local TMP_MP
+            TMP_MP=$(mktemp)
+            grep -vx "${PPORT}" /etc/dealer-adm/multiport_ports.db > "$TMP_MP" 2>/dev/null || true
+            mv "$TMP_MP" /etc/dealer-adm/multiport_ports.db
         fi
         systemctl daemon-reload
     fi
@@ -282,7 +288,7 @@ instalar_multipuerto_auto() {
     fi
 
     mkdir -p /etc/dealer-adm /etc/systemd/system /usr/local/bin
-    touch /etc/dealer-adm/multiport_ports.db
+    touch /etc/dealer-adm/multiport_ports.db /etc/dealer-adm/public_ports_dsray.db
 
     cat > /usr/local/bin/dealer-router << 'PYEOF'
 #!/usr/bin/env python3
@@ -297,6 +303,7 @@ CONFIG_FILE = "/etc/dealer-adm/multiport.json"
 PROTO_DB_MAP = {
     "bhttp": "/etc/dealer-adm/public_ports_bhttp.db",
     "hcr": "/etc/dealer-adm/public_ports_hcr.db",
+    "dsray": "/etc/dealer-adm/public_ports_dsray.db",
     "v2ray": "/etc/dealer-adm/public_ports_v2ray.db",
     "ws": "/etc/dealer-adm/public_ports_ws.db",
 }
@@ -304,10 +311,11 @@ PROTO_DB_MAP = {
 DEFAULT_ROUTES = {
     "bhttp": "127.0.0.1:10090",
     "hcr": "127.0.0.1:10095",
+    "dsray": "127.0.0.1:10085",
     "ws": "127.0.0.1:10081",
     "v2ray": "127.0.0.1:10080",
     "v2ray_path": "/v2ray",
-    "ssh": "127.0.0.1:22"
+    "ssh": "127.0.0.1:22",
 }
 
 def load_routes():
@@ -316,7 +324,8 @@ def load_routes():
             with open(CONFIG_FILE, "r") as f:
                 data = json.load(f)
                 merged = DEFAULT_ROUTES.copy()
-                merged.update(data)
+                if isinstance(data, dict):
+                    merged.update({k: v for k, v in data.items() if v})
                 return merged
         except Exception:
             pass
@@ -352,7 +361,15 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     if peek_data.startswith(b"SSH-"):
         return parse_host_port(routes["ssh"])
 
-    # 4. Firma explícita HCR
+    # 4. Firma explícita DS-Ray
+    if (
+        b"upgrade: dsray" in header_lower
+        or b"x-dsray" in header_lower
+        or b"dsray" in header_lower
+    ):
+        return parse_host_port(routes["dsray"])
+
+    # 5. Firma explícita HCR
     if (
         b"hcr" in header_lower
         or b"x-hcr" in header_lower
@@ -361,10 +378,14 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
-    # 5. Enrutamiento por puerto registrado
+    # 6. Enrutamiento por puerto registrado
+    is_dsray_port = port_in_db(PROTO_DB_MAP["dsray"], local_port)
     is_hcr_port = port_in_db(PROTO_DB_MAP["hcr"], local_port)
     is_ws_port = port_in_db(PROTO_DB_MAP["ws"], local_port)
     is_bhttp_port = port_in_db(PROTO_DB_MAP["bhttp"], local_port)
+
+    if is_dsray_port and not is_ws_port and not is_bhttp_port and not is_hcr_port:
+        return parse_host_port(routes["dsray"])
 
     if is_hcr_port and not is_ws_port and not is_bhttp_port:
         return parse_host_port(routes["hcr"])
@@ -376,6 +397,8 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     if any(v in header_lower for v in http_verbs):
         if is_ws_port:
             return parse_host_port(routes["ws"])
+        if is_dsray_port:
+            return parse_host_port(routes["dsray"])
         if is_hcr_port:
             return parse_host_port(routes["hcr"])
 
@@ -399,10 +422,9 @@ def pipe(client: socket.socket, target: socket.socket):
     except Exception:
         pass
     finally:
-        try: client.close()
-        except Exception: pass
-        try: target.close()
-        except Exception: pass
+        for s in (client, target):
+            try: s.close()
+            except Exception: pass
 
 def handle_connection(client: socket.socket, local_port: int):
     try:
@@ -455,6 +477,7 @@ PYEOF
 {
   "bhttp": "127.0.0.1:10090",
   "hcr": "127.0.0.1:10095",
+  "dsray": "127.0.0.1:10085",
   "ws": "127.0.0.1:10081",
   "v2ray": "127.0.0.1:10080",
   "v2ray_path": "/v2ray",
@@ -462,16 +485,33 @@ PYEOF
 }
 EOF
     else
-        python3 -c '
+        python3 - << 'PYEOF' 2>/dev/null || true
 import json
 p = "/etc/dealer-adm/multiport.json"
 try:
-    with open(p, "r") as f: d = json.load(f)
-    if "hcr" not in d:
-        d["hcr"] = "127.0.0.1:10095"
-        with open(p, "w") as f: json.dump(d, f, indent=2)
-except Exception: pass
-' 2>/dev/null
+    with open(p, "r") as f:
+        d = json.load(f)
+    if isinstance(d, dict):
+        changed = False
+        defaults = {
+            "bhttp": "127.0.0.1:10090",
+            "hcr": "127.0.0.1:10095",
+            "dsray": "127.0.0.1:10085",
+            "ws": "127.0.0.1:10081",
+            "v2ray": "127.0.0.1:10080",
+            "v2ray_path": "/v2ray",
+            "ssh": "127.0.0.1:22",
+        }
+        for k, v in defaults.items():
+            if k not in d:
+                d[k] = v
+                changed = True
+        if changed:
+            with open(p, "w") as f:
+                json.dump(d, f, indent=2)
+except Exception:
+    pass
+PYEOF
     fi
 }
 
@@ -4453,6 +4493,30 @@ desinstalar_bot() {
 # ══════════════════════════════════════════
 #   SUBMENÚ HERRAMIENTAS Y PROTOCOLOS
 # ══════════════════════════════════════════
+menu_dsray() {
+    local MOD="/etc/dealer-adm/scripts/menu_dsray.sh"
+    local URL="https://raw.githubusercontent.com/Dealer-Dev/SCRIPT-DEALER-ADM/main/ne/menu_dsray.sh"
+
+    mkdir -p /etc/dealer-adm/scripts
+    if [ ! -s "$MOD" ]; then
+        wget -q -O "$MOD" "$URL" || return 1
+        sed -i 's/\r$//' "$MOD"
+        chmod +x "$MOD"
+    fi
+
+    # Carga el módulo y ejecuta la función interna si el archivo define otra o la misma
+    source "$MOD"
+    if declare -f dsray_menu_loop >/dev/null 2>&1; then
+        dsray_menu_loop
+    elif declare -f dsray_instalar >/dev/null 2>&1; then
+        # Evita recursión infinita si menu_dsray() dentro de MOD llama a sí misma
+        local fn_body
+        fn_body=$(declare -f menu_dsray | sed '1,2d;$d')
+        if [ -n "$fn_body" ]; then
+            eval "$fn_body"
+        fi
+    fi
+}
 
 menu_herramientas() {
     while true; do
@@ -4463,22 +4527,24 @@ menu_herramientas() {
         V2_ST=$(systemctl is-active --quiet v2ray 2>/dev/null && [ -s /etc/dealer-adm/public_ports_v2ray.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         BH_ST=$(systemctl is-active --quiet bhttp-internal 2>/dev/null && [ -s "$CONFIG_BHTTP_DB" ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         HC_ST=$(systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
+        DS_ST=$(systemctl is-active --quiet dsray-internal 2>/dev/null && [ -s /etc/dealer-adm/public_ports_dsray.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
 
         printf " ${NEON}◈${NC} ${W}WebSocket${NC}  %-12b ${NEON}◈${NC} ${W}BadVPN 7200${NC} %b\n" "$WS_ST" "$(status_service badvpn-7200)"
         printf " ${NEON}◈${NC} ${W}UDP Custom${NC} %-11b ${NEON}◈${NC} ${W}BadVPN 7300${NC} %b\n" "$(ps aux | grep -i UDP-Custom | grep -v grep | grep -q . && echo -e "${NEON}◆ ON${NC}" || echo -e "${R}◇ OFF${NC}")" "$(status_service badvpn-7300)"
         printf " ${NEON}◈${NC} ${W}SSL/TLS${NC}    %-12b ${NEON}◈${NC} ${W}V2Ray${NC}       %b\n" "$(status_service stunnel4)" "$V2_ST"
         printf " ${NEON}◈${NC} ${W}ZIVPN${NC}      %-12b ${NEON}◈${NC} ${W}SlowDNS${NC}     %b\n" "$(status_service zivpn)" "$(status_service server-sldns)"
         printf " ${NEON}◈${NC} ${W}Dropbear${NC}   %-12b ${NEON}◈${NC} ${W}BHTTP${NC}       %b\n" "$(status_service dropbear)" "$BH_ST"
-        printf " ${NEON}◈${NC} ${W}HCR${NC}        %-12b\n" "$HC_ST"
+        printf " ${NEON}◈${NC} ${W}HCR${NC}        %-12b ${NEON}◈${NC} ${W}DS-Ray${NC}      %b\n" "$HC_ST" "$DS_ST"
         echo ""; sep
-        printf " \033[1;97m[1] %-22s [2] %s\033[0m\n" "WebSocket Python" "BadVPN UDP"
+        printf " \033[1;97m[1] %-22s [2] %s\033[0m\n" "WebSocket Python" "BadVPN"
         printf " \033[1;97m[3] %-22s [4] %s\033[0m\n" "UDP Custom" "SSL/TLS Stunnel"
-        printf " \033[1;97m[5] %-22s [6] %s\033[0m\n" "V2Ray VMess" "ZIV VPN"
+        printf " \033[1;97m[5] %-22s [6] %s\033[0m\n" "V2Ray VMess" "ZIVPN"
         printf " \033[1;97m[7] %-22s [8] %s\033[0m\n" "Banner SSH" "Mejorar Velocidad UDP"
         printf " \033[1;97m[9] %-22s [10] %s\033[0m\n" "Anti-DDoS" "SlowDNS"
-        printf " \033[1;97m[11] %-21s [12] %s\033[0m\n" "Dropbear SSH" "UDP Hysteria Mod"
+        printf " \033[1;97m[11] %-21s [12] %s\033[0m\n" "Dropbear" "UDP Hysteria Mod"
         printf " \033[1;97m[13] %-21s [14] %s\033[0m\n" "Shadowsocks" "Limpieza/Auto-reinicio"
-        printf " \033[1;97m[15] %-21s [16] %s\033[0m\n" "BHTTPTUNNEL" "HCR"
+        printf " \033[1;97m[15] %-21s [16] %s\033[0m\n" "BHTTP" "HCR"
+        printf " \033[1;97m[17] %-21s\033[0m\n" "DS-Ray"
         sep
         printf " ${W}[0]${NC} Volver\n"; sep; echo ""
         read -p " Opcion: " OPT
@@ -4499,6 +4565,7 @@ menu_herramientas() {
             14) menu_limpieza ;;
             15) menu_bhttp ;;
             16) menu_hcr ;;
+            17) menu_dsray ;;
             0) break ;;
             *) echo -e "  ${R}Opcion invalida${NC}"; sleep 1 ;;
         esac
