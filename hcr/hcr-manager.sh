@@ -85,7 +85,7 @@ case "$cmd" in
         port="${2:-8881}"
         frame="${HCR_MAX_DOWNLOAD_FRAME:-6144}"
         poll="${HCR_DOWNLOAD_POLL_TIMEOUT:-8s}"
-        [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1024 && 10#$port <= 65535 )) || { echo "Puerto inválido." >&2; exit 1; }
+        [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Puerto inválido." >&2; exit 1; }
         [[ -x "$BIN_PATH" ]] || install_binary
         hcr_opts=$(HCR_MAX_DOWNLOAD_FRAME="$frame" HCR_DOWNLOAD_POLL_TIMEOUT="$poll" python3 "$HCR_DIR/hcr-settings.py" --binary "$BIN_PATH")
         write_unit "$port" "$hcr_opts"
