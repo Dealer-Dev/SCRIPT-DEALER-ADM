@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.3"
+SCRIPT_VERSION="1.4"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -4556,7 +4556,7 @@ menu_hcr() {
         read -p "  Opción: " H_OPT
         case "$H_OPT" in
             1)
-                read -p "  Puerto HCR (1024-65535): " HP
+                read -p "  Puerto HCR: " HP
                 HP=$(echo "$HP" | tr -dc '0-9')
                 [ -n "$HP" ] && bash "$HCR_MODULE_DIR/hcr-manager.sh" install "$HP"
                 sleep 2 ;;
