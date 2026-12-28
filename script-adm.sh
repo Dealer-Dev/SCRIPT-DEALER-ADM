@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.2"
+SCRIPT_VERSION="1.3"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -25,9 +25,11 @@ DIR_SERVICES="/etc/systemd/system"
 DIR_BHTTP="/etc/dealer-adm/bhttp"
 BHTTP_BIN="/usr/local/bin/bhttp-server"
 CONFIG_BHTTP_DB="$DIR_BHTTP/ports.db"
-DIR_HCR="/etc/dealer-adm/hcr"
-HCR_BIN="/usr/local/bin/hcr-server"
+HCR_REPO_BASE="https://raw.githubusercontent.com/Dealer-Dev/SCRIPT-DEALER-ADM/main/hcr"
+HCR_MODULE_DIR="/etc/dealer-adm/hcr-module"
 CONFIG_HCR_DB="/etc/dealer-adm/public_ports_hcr.db"
+mkdir -p "$HCR_MODULE_DIR"
+touch "$CONFIG_HCR_DB"
 
 # Crear directorios del sistema y otorgar permisos full
 mkdir -p $DIR_SCRIPTS
@@ -2709,7 +2711,7 @@ EOF
         echo ""
     fi
 
-    if systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ]; then
+    if hcr_estado_activo; then
         H_P=$(paste -sd "," "$CONFIG_HCR_DB")
         echo -e "  ${C}HCR (Puerto ${H_P}):${NC}"
         echo -e "  ${W}$SERVER_IP:${H_P}@$USR_NAME:$USR_PASS${NC}"
@@ -3941,7 +3943,11 @@ desinstalar_script() {
     [ "$CONFIRM" != "si" ] && echo -e "  ${Y}Cancelado${NC}" && sleep 1 && return
 
     echo -e "\n  ${C}Desinstalando...${NC}"
-    for svc in ws-proxy-* badvpn-* udp-custom stunnel4 v2ray zivpn hysteria-server bhttp-* hcr-* dealer-multi-*; do
+    if [ -x "${HCR_MODULE_DIR:-/etc/dealer-adm/hcr-module}/hcr-manager.sh" ]; then
+        bash "${HCR_MODULE_DIR:-/etc/dealer-adm/hcr-module}/hcr-manager.sh" uninstall >/dev/null 2>&1 || true
+    fi
+
+    for svc in ws-proxy-* badvpn-* udp-custom stunnel4 v2ray zivpn hysteria-server bhttp-* hcr-* dealer-hcr-* dealer-multi-*; do
         systemctl stop $svc 2>/dev/null
         systemctl disable $svc 2>/dev/null
         rm -f /etc/systemd/system/$svc.service
@@ -3956,7 +3962,6 @@ desinstalar_script() {
     rm -rf /etc/dealer-adm
     rm -rf $DIR_SCRIPTS
     rm -f $BHTTP_BIN
-    rm -f $HCR_BIN
 
     echo -e "  ${G}Script desinstalado correctamente${NC}"
     sleep 2
@@ -4518,6 +4523,62 @@ menu_dsray() {
     fi
 }
 
+cargar_modulo_hcr() {
+    mkdir -p "$HCR_MODULE_DIR"
+    local f
+    for f in hcr-settings.py hcr-manager.sh hcr-audit.sh; do
+        wget -qO "$HCR_MODULE_DIR/$f" "${HCR_REPO_BASE}/${f}" 2>/dev/null || true
+    done
+    chmod +x "$HCR_MODULE_DIR/hcr-manager.sh" "$HCR_MODULE_DIR/hcr-audit.sh" 2>/dev/null || true
+}
+
+hcr_estado_activo() {
+    [ -s "$CONFIG_HCR_DB" ] && systemctl list-units --type=service --state=active 'dealer-hcr-*.service' 2>/dev/null | grep -q 'dealer-hcr-'
+}
+
+menu_hcr() {
+    cargar_modulo_hcr
+    while true; do
+        banner; sep
+        echo -e "  ${Y}  MÓDULO HCR${NC}"; sep; echo ""
+        if hcr_estado_activo; then
+            echo -e "  Estado: ${NEON}◆ ON ${NC} | Puertos: ${W}$(paste -sd ',' "$CONFIG_HCR_DB")${NC}"
+        else
+            echo -e "  Estado: ${R}◇ OFF${NC}"
+        fi
+        echo ""; sep
+        echo -e "  ${W}[1]${NC} Instalar / Agregar puerto HCR"
+        echo -e "  ${W}[2]${NC} Eliminar puerto HCR"
+        echo -e "  ${W}[3]${NC} Auditar servicio HCR"
+        echo -e "  ${W}[4]${NC} Sincronizar archivos /hcr"
+        echo -e "  ${W}[5]${NC} Desinstalar HCR"
+        echo -e "  ${W}[0]${NC} Volver"; sep
+        read -p "  Opción: " H_OPT
+        case "$H_OPT" in
+            1)
+                read -p "  Puerto HCR (1024-65535): " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                [ -n "$HP" ] && bash "$HCR_MODULE_DIR/hcr-manager.sh" install "$HP"
+                sleep 2 ;;
+            2)
+                read -p "  Puerto a eliminar: " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                [ -n "$HP" ] && bash "$HCR_MODULE_DIR/hcr-manager.sh" remove-port "$HP"
+                sleep 2 ;;
+            3)
+                bash "$HCR_MODULE_DIR/hcr-audit.sh"
+                read -p "  ENTER..." ;;
+            4)
+                cargar_modulo_hcr
+                echo -e "  ${G}[OK] Módulo HCR actualizado.${NC}"; sleep 1 ;;
+            5)
+                bash "$HCR_MODULE_DIR/hcr-manager.sh" uninstall
+                sleep 2 ;;
+            0) break ;;
+        esac
+    done
+}
+
 menu_herramientas() {
     while true; do
         banner; sep
@@ -4526,7 +4587,7 @@ menu_herramientas() {
         WS_ST=$(systemctl is-active --quiet ws-proxy-internal 2>/dev/null && [ -s /etc/dealer-adm/public_ports_ws.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         V2_ST=$(systemctl is-active --quiet v2ray 2>/dev/null && [ -s /etc/dealer-adm/public_ports_v2ray.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         BH_ST=$(systemctl is-active --quiet bhttp-internal 2>/dev/null && [ -s "$CONFIG_BHTTP_DB" ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
-        HC_ST=$(systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
+        HC_ST=$(hcr_estado_activo && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
         DS_ST=$(systemctl is-active --quiet dsray-internal 2>/dev/null && [ -s /etc/dealer-adm/public_ports_dsray.db ] && echo -e "${NEON}◆ ON ${NC}" || echo -e "${R}◇ OFF${NC}")
 
         printf " ${NEON}◈${NC} ${W}WebSocket${NC}  %-12b ${NEON}◈${NC} ${W}BadVPN 7200${NC} %b\n" "$WS_ST" "$(status_service badvpn-7200)"
@@ -4630,7 +4691,7 @@ menu_principal() {
             fi
         fi
 
-        if systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ]; then
+        if hcr_estado_activo; then
             HCR_PORTS=$(paste -sd "," "$CONFIG_HCR_DB")
             if [ -z "$C1" ]; then
                 C1="${NEON}◈${NC} ${W}HCR:${HCR_PORTS}${NC} ${NEON}◆ ON${NC}"
