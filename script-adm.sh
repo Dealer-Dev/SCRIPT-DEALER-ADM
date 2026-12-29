@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.7"
+SCRIPT_VERSION="1.8"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -280,7 +280,7 @@ PROTO_DB_MAP = {
 
 DEFAULT_ROUTES = {
     "bhttp": "127.0.0.1:10090",
-    "hcr": "127.0.0.1:8880",
+    "hcr": "127.0.0.1:10095",
     "dsray": "127.0.0.1:10085",
     "ws": "127.0.0.1:10081",
     "v2ray": "127.0.0.1:10080",
@@ -349,7 +349,7 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
-    # 5. Firma explícita BHTTP (evitando capturar tráfico HCR en puerto exclusivo HCR)
+    # 5. Firma explícita BHTTP (sin pisar puertos registrados en HCR)
     if peek_data and (b"bhttp" in header_lower or b"bhp1" in header_lower or (peek_data[0] in (0, 1, 2, 3, 4) and not is_hcr_port)):
         return parse_host_port(routes["bhttp"])
 
@@ -446,7 +446,7 @@ PYEOF
         cat > /etc/dealer-adm/multiport.json << 'EOF'
 {
   "bhttp": "127.0.0.1:10090",
-  "hcr": "127.0.0.1:8880",
+  "hcr": "127.0.0.1:10095",
   "dsray": "127.0.0.1:10085",
   "ws": "127.0.0.1:10081",
   "v2ray": "127.0.0.1:10080",
@@ -465,7 +465,7 @@ try:
         changed = False
         defaults = {
             "bhttp": "127.0.0.1:10090",
-            "hcr": "127.0.0.1:8880",
+            "hcr": "127.0.0.1:10095",
             "dsray": "127.0.0.1:10085",
             "ws": "127.0.0.1:10081",
             "v2ray": "127.0.0.1:10080",
@@ -473,7 +473,7 @@ try:
             "ssh": "127.0.0.1:22",
         }
         for k, v in defaults.items():
-            if k not in d or (k == "hcr" and d.get(k) == "127.0.0.1:10095"):
+            if k not in d or (k == "hcr" and d.get(k) == "127.0.0.1:8880"):
                 d[k] = v
                 changed = True
         if changed:
@@ -1743,16 +1743,26 @@ hcr_desinstalar_todo() {
 }
 
 menu_hcr() {
+    cargar_modulo_hcr
+    local mgr="${HCR_MODULE_DIR}/hcr-manager.sh"
+    local audit_sh="${HCR_MODULE_DIR}/hcr-audit.sh"
+    local backend_port="${HCR_BACKEND_PORT:-10095}"
+    local backend_svc="dealer-hcr-${backend_port}.service"
+
     while true; do
         clear
-        ACTIVOS=0
-        PUERTOS=""
-        if systemctl is-active --quiet hcr-internal 2>/dev/null && [ -s "$CONFIG_HCR_DB" ]; then
-            while read -r L_PORT; do
-                [ -z "$L_PORT" ] && continue
-                if systemctl is-active --quiet "dealer-multi-$L_PORT" 2>/dev/null; then
+        local ACTIVOS=0
+        local PUERTOS=""
+        local port_item
+        if [ -s "$CONFIG_HCR_DB" ]; then
+            while read -r port_item; do
+                port_item=$(echo "$port_item" | tr -dc '0-9')
+                [ -z "$port_item" ] && continue
+                [ "$port_item" = "$backend_port" ] && continue
+                if systemctl is-active --quiet "dealer-multi-${port_item}.service" 2>/dev/null || \
+                   systemctl is-active --quiet "dealer-hcr-${port_item}.service" 2>/dev/null; then
                     ((ACTIVOS++))
-                    [ -z "$PUERTOS" ] && PUERTOS="$L_PORT" || PUERTOS="$PUERTOS,$L_PORT"
+                    [ -z "$PUERTOS" ] && PUERTOS="$port_item" || PUERTOS="${PUERTOS},${port_item}"
                 fi
             done < "$CONFIG_HCR_DB"
         fi
@@ -1782,18 +1792,79 @@ menu_hcr() {
         echo ""
         read -p " Selecciona una opción: " H_OPT
         case $H_OPT in
-            1) hcr_instalar_binario ;;
-            2) hcr_agregar_puerto ;;
-            3) hcr_listar_puertos ;;
-            4) hcr_reiniciar_puerto ;;
-            5) hcr_eliminar_puerto ;;
-            6) hcr_detener_todos ;;
-            7) hcr_datos_http_custom ;;
-            8) hcr_reiniciar_todos ;;
-            9) hcr_ver_logs ;;
-            10) hcr_desinstalar_todo ;;
+            1)
+                cargar_modulo_hcr
+                bash "$mgr" install-bin
+                echo -e "\n${G:-}Binario HCR instalado/actualizado sin activar puertos.${NC:-}"
+                read -p " ENTER..." ;;
+            2)
+                read -p " Puerto HCR (1-65535): " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                if [ -n "$HP" ] && [ "$HP" -ge 1 ] && [ "$HP" -le 65535 ]; then
+                    bash "$mgr" install "$HP"
+                else
+                    echo -e "\n${R:-}Puerto inválido.${NC:-}"
+                fi
+                sleep 2 ;;
+            3)
+                echo ""
+                cat "$CONFIG_HCR_DB" 2>/dev/null || true
+                echo ""
+                systemctl list-units --all --type=service --no-pager 'dealer-hcr-*.service' 'dealer-multi-*.service' 'hcr-internal.service' 2>/dev/null || true
+                read -p " ENTER..." ;;
+            4)
+                read -p " Puerto a reiniciar: " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                if [ -n "$HP" ]; then
+                    systemctl restart "dealer-hcr-${HP}.service" 2>/dev/null || true
+                    systemctl restart "dealer-multi-${HP}.service" 2>/dev/null || true
+                    systemctl is-active --quiet "$backend_svc" 2>/dev/null && systemctl restart "$backend_svc" 2>/dev/null || true
+                fi
+                sleep 1 ;;
+            5)
+                read -p " Puerto a eliminar: " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                if [ -n "$HP" ]; then
+                    bash "$mgr" remove-port "$HP"
+                    systemctl reset-failed "dealer-hcr-${HP}.service" 2>/dev/null || true
+                fi
+                sleep 2 ;;
+            6)
+                systemctl stop "$backend_svc" 'dealer-hcr-*.service' hcr-internal.service 2>/dev/null || true
+                systemctl reset-failed 'dealer-hcr-*.service' 2>/dev/null || true
+                echo -e "\n${Y:-}Motor HCR detenido.${NC:-}"; sleep 1 ;;
+            7)
+                local SRV_IP
+                SRV_IP=$(ip -4 addr show scope global | grep inet | awk '{print $2}' | cut -d/ -f1 | head -1)
+                echo ""
+                echo -e " IP: ${SRV_IP} | Puertos HCR: ${PUERTOS}"
+                [ -f /etc/dealer-adm/hcr/hcr.env ] && cat /etc/dealer-adm/hcr/hcr.env
+                read -p " ENTER..." ;;
+            8)
+                systemctl is-active --quiet "$backend_svc" 2>/dev/null && systemctl restart "$backend_svc" 2>/dev/null || true
+                if [ -s "$CONFIG_HCR_DB" ]; then
+                    while read -r port_item; do
+                        port_item=$(echo "$port_item" | tr -dc '0-9')
+                        [ -z "$port_item" ] && continue
+                        systemctl restart "dealer-multi-${port_item}.service" 2>/dev/null || true
+                    done < "$CONFIG_HCR_DB"
+                fi
+                echo -e "\n${G:-}Servicios HCR / multipuerto reiniciados.${NC:-}"; sleep 1 ;;
+            9)
+                if [ -x "$audit_sh" ]; then
+                    bash "$audit_sh"
+                else
+                    journalctl -u "$backend_svc" -u 'dealer-hcr-*.service' -u hcr-internal.service -n 50 --no-pager 2>/dev/null || true
+                fi
+                read -p " ENTER..." ;;
+            10)
+                bash "$mgr" uninstall
+                systemctl stop hcr-internal.service 2>/dev/null || true
+                systemctl reset-failed 'dealer-hcr-*.service' 2>/dev/null || true
+                systemctl daemon-reload
+                read -p " ENTER..." ;;
             0) break ;;
-            *) echo -e "\n${R}Opción inválida.${NC}"; sleep 1 ;;
+            *) echo -e "\n${R:-}Opción inválida.${NC:-}"; sleep 1 ;;
         esac
     done
 }
