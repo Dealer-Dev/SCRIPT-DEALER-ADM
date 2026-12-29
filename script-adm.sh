@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.1"
+SCRIPT_VERSION="1.3"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -344,7 +344,7 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["dsray"])
 
-    # 4. Firma explícita HCR
+    # 4. Firma explícita HCR (antes que BHTTP para no robar handshakes en puertos compartidos)
     if (
         b"hcr" in header_lower
         or b"x-hcr" in header_lower
@@ -353,11 +353,7 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
-    # 5. Puerto registrado exclusivamente en HCR
-    if is_hcr_port and not is_ws_port and not is_bhttp_port:
-        return parse_host_port(routes["hcr"])
-
-    # 6. Firma explícita BHTTP (nunca captura puertos HCR)
+    # 5. Firma explícita BHTTP
     if peek_data and (
         b"bhttp" in header_lower
         or b"bhp1" in header_lower
@@ -365,10 +361,15 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["bhttp"])
 
-    # 7. Enrutamiento por puerto registrado restante
-    if is_dsray_port and not is_ws_port and not is_bhttp_port:
+    # 6. Puerto exclusivo HCR
+    if is_hcr_port and not is_ws_port and not is_bhttp_port:
+        return parse_host_port(routes["hcr"])
+
+    # 7. Puerto exclusivo DS-Ray
+    if is_dsray_port and not is_ws_port and not is_bhttp_port and not is_hcr_port:
         return parse_host_port(routes["dsray"])
 
+    # 8. HTTP / WebSocket por puerto registrado
     http_verbs = (
         b"upgrade: websocket", b"x-real-host", b"get ", b"connect ",
         b"post ", b"head ", b"put ", b"options "
@@ -376,7 +377,7 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     if any(v in header_lower for v in http_verbs):
         if is_ws_port:
             return parse_host_port(routes["ws"])
-        if is_hcr_port:
+        if is_hcr_port and not is_bhttp_port:
             return parse_host_port(routes["hcr"])
         if is_dsray_port:
             return parse_host_port(routes["dsray"])
