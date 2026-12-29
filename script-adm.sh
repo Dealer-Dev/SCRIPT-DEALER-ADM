@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.6"
+SCRIPT_VERSION="1.7"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -4512,20 +4512,22 @@ menu_hcr() {
     cargar_modulo_hcr
     local mgr="${HCR_MODULE_DIR}/hcr-manager.sh"
     local audit_sh="${HCR_MODULE_DIR}/hcr-audit.sh"
-    local backend_svc="dealer-hcr-${HCR_BACKEND_PORT:-8880}.service"
+    local backend_port="${HCR_BACKEND_PORT:-8880}"
+    local backend_svc="dealer-hcr-${backend_port}.service"
 
     while true; do
         clear
-        ACTIVOS=0
-        PUERTOS=""
+        local ACTIVOS=0
+        local PUERTOS=""
+        local port_item
         if [ -s "$CONFIG_HCR_DB" ]; then
-            while read -r L_PORT; do
-                L_PORT=$(echo "$L_PORT" | tr -dc '0-9')
-                [ -z "$L_PORT" ] && continue
-                if systemctl is-active --quiet "dealer-multi-${L_PORT}.service" 2>/dev/null || \
-                   systemctl is-active --quiet "dealer-hcr-${L_PORT}.service" 2>/dev/null; then
+            while read -r port_item; do
+                port_item=$(echo "$port_item" | tr -dc '0-9')
+                [ -z "$port_item" ] && continue
+                if systemctl is-active --quiet "dealer-multi-${port_item}.service" 2>/dev/null || \
+                   systemctl is-active --quiet "dealer-hcr-${port_item}.service" 2>/dev/null; then
                     ((ACTIVOS++))
-                    [ -z "$PUERTOS" ] && PUERTOS="$L_PORT" || PUERTOS="$PUERTOS,$L_PORT"
+                    [ -z "$PUERTOS" ] && PUERTOS="$port_item" || PUERTOS="${PUERTOS},${port_item}"
                 fi
             done < "$CONFIG_HCR_DB"
         fi
@@ -4557,23 +4559,23 @@ menu_hcr() {
         case $H_OPT in
             1)
                 cargar_modulo_hcr
-                rm -rf /opt/dealer-hcr
-                bash "$mgr" install "${HCR_BACKEND_PORT:-8880}"
+                bash "$mgr" install-bin
+                echo -e "\n${G:-}Binario HCR instalado/actualizado sin activar puertos.${NC:-}"
                 read -p " ENTER..." ;;
             2)
-                read -p " Puerto HCR (1-65535): " HP
+                read -p " Puerto HCR: " HP
                 HP=$(echo "$HP" | tr -dc '0-9')
                 if [ -n "$HP" ] && [ "$HP" -ge 1 ] && [ "$HP" -le 65535 ]; then
                     bash "$mgr" install "$HP"
                 else
-                    echo -e "\n${R}Puerto inválido.${NC}"
+                    echo -e "\n${R:-}Puerto inválido.${NC:-}"
                 fi
                 sleep 2 ;;
             3)
                 echo ""
                 cat "$CONFIG_HCR_DB" 2>/dev/null || true
                 echo ""
-                systemctl list-units --type=service --no-pager 'dealer-hcr-*.service' 'dealer-multi-*.service' 2>/dev/null || true
+                systemctl list-units --all --type=service --no-pager 'dealer-hcr-*.service' 'dealer-multi-*.service' 'hcr-internal.service' 2>/dev/null || true
                 read -p " ENTER..." ;;
             4)
                 read -p " Puerto a reiniciar: " HP
@@ -4581,45 +4583,53 @@ menu_hcr() {
                 if [ -n "$HP" ]; then
                     systemctl restart "dealer-hcr-${HP}.service" 2>/dev/null || true
                     systemctl restart "dealer-multi-${HP}.service" 2>/dev/null || true
-                    systemctl restart "$backend_svc" 2>/dev/null || true
+                    systemctl is-active --quiet "$backend_svc" 2>/dev/null && systemctl restart "$backend_svc" 2>/dev/null || true
                 fi
                 sleep 1 ;;
             5)
                 read -p " Puerto a eliminar: " HP
                 HP=$(echo "$HP" | tr -dc '0-9')
-                [ -n "$HP" ] && bash "$mgr" remove-port "$HP"
+                if [ -n "$HP" ]; then
+                    bash "$mgr" remove-port "$HP"
+                    systemctl reset-failed "dealer-hcr-${HP}.service" 2>/dev/null || true
+                fi
                 sleep 2 ;;
             6)
-                systemctl stop "$backend_svc" 'dealer-hcr-*.service' 2>/dev/null || true
-                echo -e "\n${Y}Motor HCR detenido.${NC}"; sleep 1 ;;
+                systemctl stop "$backend_svc" 'dealer-hcr-*.service' hcr-internal.service 2>/dev/null || true
+                systemctl reset-failed 'dealer-hcr-*.service' 2>/dev/null || true
+                echo -e "\n${Y:-}Motor HCR detenido.${NC:-}"; sleep 1 ;;
             7)
+                local SRV_IP
                 SRV_IP=$(ip -4 addr show scope global | grep inet | awk '{print $2}' | cut -d/ -f1 | head -1)
                 echo ""
                 echo -e " IP: ${SRV_IP} | Puertos HCR: ${PUERTOS}"
                 [ -f /etc/dealer-adm/hcr/hcr.env ] && cat /etc/dealer-adm/hcr/hcr.env
                 read -p " ENTER..." ;;
             8)
-                systemctl restart "$backend_svc" 2>/dev/null || true
+                systemctl is-active --quiet "$backend_svc" 2>/dev/null && systemctl restart "$backend_svc" 2>/dev/null || true
                 if [ -s "$CONFIG_HCR_DB" ]; then
-                    while read -r L_PORT; do
-                        L_PORT=$(echo "$L_PORT" | tr -dc '0-9')
-                        [ -z "$L_PORT" ] && continue
-                        systemctl restart "dealer-multi-${L_PORT}.service" 2>/dev/null || true
+                    while read -r port_item; do
+                        port_item=$(echo "$port_item" | tr -dc '0-9')
+                        [ -z "$port_item" ] && continue
+                        systemctl restart "dealer-multi-${port_item}.service" 2>/dev/null || true
                     done < "$CONFIG_HCR_DB"
                 fi
-                echo -e "\n${G}Servicios HCR / multipuerto reiniciados.${NC}"; sleep 1 ;;
+                echo -e "\n${G:-}Servicios HCR / multipuerto reiniciados.${NC:-}"; sleep 1 ;;
             9)
                 if [ -x "$audit_sh" ]; then
                     bash "$audit_sh"
                 else
-                    journalctl -u "$backend_svc" -u 'dealer-hcr-*.service' -n 50 --no-pager 2>/dev/null || true
+                    journalctl -u "$backend_svc" -u 'dealer-hcr-*.service' -u hcr-internal.service -n 50 --no-pager 2>/dev/null || true
                 fi
                 read -p " ENTER..." ;;
             10)
                 bash "$mgr" uninstall
+                systemctl stop hcr-internal.service 2>/dev/null || true
+                systemctl reset-failed 'dealer-hcr-*.service' 2>/dev/null || true
+                systemctl daemon-reload
                 read -p " ENTER..." ;;
             0) break ;;
-            *) echo -e "\n${R}Opción inválida.${NC}"; sleep 1 ;;
+            *) echo -e "\n${R:-}Opción inválida.${NC:-}"; sleep 1 ;;
         esac
     done
 }
