@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.5"
+SCRIPT_VERSION="1.6"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -207,8 +207,13 @@ activar_puerto_compartido() {
     sed -i '/^[[:space:]]*$/d' "$DB_PROTO"
     grep -qx "${PPORT}" "$DB_PROTO" || echo "${PPORT}" >> "$DB_PROTO"
 
-    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
-    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
+    if [ "$PROTO" = "hcr" ] && [ -f /etc/dealer-adm/public_ports_bhttp.db ]; then
+        sed -i "/^${PPORT}\$/d" /etc/dealer-adm/public_ports_bhttp.db
+    fi
+
+    systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "dealer-hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
+    systemctl disable "bhttp-${PPORT}" "hcr-${PPORT}" "dealer-hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
+    rm -f "/etc/systemd/system/dealer-hcr-${PPORT}.service"
 
     cat > "/etc/systemd/system/dealer-multi-${PPORT}.service" << EOF
 [Unit]
@@ -241,43 +246,6 @@ EOF
     grep -qx "${PPORT}" /etc/dealer-adm/multiport_ports.db || echo "${PPORT}" >> /etc/dealer-adm/multiport_ports.db
 }
 
-eliminar_puerto_compartido() {
-    local PROTO="$1"
-    local PPORT
-    PPORT=$(echo "$2" | tr -dc '0-9')
-    [ -z "$PPORT" ] && return 1
-    local DB_PROTO="/etc/dealer-adm/public_ports_${PROTO}.db"
-
-    if [ -f "$DB_PROTO" ]; then
-        local TMP_DB
-        TMP_DB=$(mktemp)
-        grep -vx "${PPORT}" "$DB_PROTO" > "$TMP_DB" 2>/dev/null || true
-        mv "$TMP_DB" "$DB_PROTO"
-    fi
-
-    local STILL_USED=0
-    for f in /etc/dealer-adm/public_ports_*.db; do
-        [ -f "$f" ] || continue
-        if grep -qx "${PPORT}" "$f" 2>/dev/null; then
-            STILL_USED=1
-            break
-        fi
-    done
-
-    if [ "$STILL_USED" -eq 0 ]; then
-        systemctl stop "dealer-multi-${PPORT}" 2>/dev/null || true
-        systemctl disable "dealer-multi-${PPORT}" 2>/dev/null || true
-        rm -f "/etc/systemd/system/dealer-multi-${PPORT}.service"
-        if [ -f /etc/dealer-adm/multiport_ports.db ]; then
-            local TMP_MP
-            TMP_MP=$(mktemp)
-            grep -vx "${PPORT}" /etc/dealer-adm/multiport_ports.db > "$TMP_MP" 2>/dev/null || true
-            mv "$TMP_MP" /etc/dealer-adm/multiport_ports.db
-        fi
-        systemctl daemon-reload
-    fi
-}
-
 # ======================================================================
 #   MOTOR MULTIPUERTO INVISIBLE (PERMITE COMPARTIR CUALQUIER PUERTO)
 # ======================================================================
@@ -290,7 +258,7 @@ instalar_multipuerto_auto() {
     fi
 
     mkdir -p /etc/dealer-adm /etc/systemd/system /usr/local/bin
-    touch /etc/dealer-adm/multiport_ports.db /etc/dealer-adm/public_ports_dsray.db
+    touch /etc/dealer-adm/multiport_ports.db /etc/dealer-adm/public_ports_dsray.db /etc/dealer-adm/public_ports_hcr.db
 
     cat > /usr/local/bin/dealer-router << 'PYEOF'
 #!/usr/bin/env python3
@@ -312,7 +280,7 @@ PROTO_DB_MAP = {
 
 DEFAULT_ROUTES = {
     "bhttp": "127.0.0.1:10090",
-    "hcr": "127.0.0.1:10095",
+    "hcr": "127.0.0.1:8880",
     "dsray": "127.0.0.1:10085",
     "ws": "127.0.0.1:10081",
     "v2ray": "127.0.0.1:10080",
@@ -350,20 +318,21 @@ def port_in_db(db_path: str, port: int) -> bool:
 def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     header_lower = peek_data.lower() if peek_data else b""
 
-    # 1. Firma explícita BHTTP
-    if peek_data and (peek_data[0] in (0, 1, 2, 3, 4) or b"bhttp" in header_lower or b"bhp1" in header_lower):
-        return parse_host_port(routes["bhttp"])
+    is_dsray_port = port_in_db(PROTO_DB_MAP["dsray"], local_port)
+    is_hcr_port = port_in_db(PROTO_DB_MAP["hcr"], local_port)
+    is_ws_port = port_in_db(PROTO_DB_MAP["ws"], local_port)
+    is_bhttp_port = port_in_db(PROTO_DB_MAP["bhttp"], local_port)
+
+    # 1. SSH directo
+    if peek_data.startswith(b"SSH-"):
+        return parse_host_port(routes["ssh"])
 
     # 2. V2Ray por path
     v2_path = routes.get("v2ray_path", "/v2ray").encode("utf-8", errors="ignore").lower()
     if v2_path and v2_path in header_lower:
         return parse_host_port(routes["v2ray"])
 
-    # 3. SSH directo
-    if peek_data.startswith(b"SSH-"):
-        return parse_host_port(routes["ssh"])
-
-    # 4. Firma explícita DS-Ray
+    # 3. Firma explícita DS-Ray
     if (
         b"upgrade: dsray" in header_lower
         or b"x-dsray" in header_lower
@@ -371,7 +340,7 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["dsray"])
 
-    # 5. Firma explícita HCR
+    # 4. Firma explícita HCR
     if (
         b"hcr" in header_lower
         or b"x-hcr" in header_lower
@@ -380,29 +349,28 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
+    # 5. Firma explícita BHTTP (evitando capturar tráfico HCR en puerto exclusivo HCR)
+    if peek_data and (b"bhttp" in header_lower or b"bhp1" in header_lower or (peek_data[0] in (0, 1, 2, 3, 4) and not is_hcr_port)):
+        return parse_host_port(routes["bhttp"])
+
     # 6. Enrutamiento por puerto registrado
-    is_dsray_port = port_in_db(PROTO_DB_MAP["dsray"], local_port)
-    is_hcr_port = port_in_db(PROTO_DB_MAP["hcr"], local_port)
-    is_ws_port = port_in_db(PROTO_DB_MAP["ws"], local_port)
-    is_bhttp_port = port_in_db(PROTO_DB_MAP["bhttp"], local_port)
+    if is_hcr_port and not is_ws_port and not is_bhttp_port:
+        return parse_host_port(routes["hcr"])
 
     if is_dsray_port and not is_ws_port and not is_bhttp_port and not is_hcr_port:
         return parse_host_port(routes["dsray"])
-
-    if is_hcr_port and not is_ws_port and not is_bhttp_port:
-        return parse_host_port(routes["hcr"])
 
     http_verbs = (
         b"upgrade: websocket", b"x-real-host", b"get ", b"connect ",
         b"post ", b"head ", b"put ", b"options "
     )
     if any(v in header_lower for v in http_verbs):
+        if is_hcr_port and not is_ws_port:
+            return parse_host_port(routes["hcr"])
         if is_ws_port:
             return parse_host_port(routes["ws"])
         if is_dsray_port:
             return parse_host_port(routes["dsray"])
-        if is_hcr_port:
-            return parse_host_port(routes["hcr"])
 
     return parse_host_port(routes["ssh"])
 
@@ -478,7 +446,7 @@ PYEOF
         cat > /etc/dealer-adm/multiport.json << 'EOF'
 {
   "bhttp": "127.0.0.1:10090",
-  "hcr": "127.0.0.1:10095",
+  "hcr": "127.0.0.1:8880",
   "dsray": "127.0.0.1:10085",
   "ws": "127.0.0.1:10081",
   "v2ray": "127.0.0.1:10080",
@@ -497,7 +465,7 @@ try:
         changed = False
         defaults = {
             "bhttp": "127.0.0.1:10090",
-            "hcr": "127.0.0.1:10095",
+            "hcr": "127.0.0.1:8880",
             "dsray": "127.0.0.1:10085",
             "ws": "127.0.0.1:10081",
             "v2ray": "127.0.0.1:10080",
@@ -505,7 +473,7 @@ try:
             "ssh": "127.0.0.1:22",
         }
         for k, v in defaults.items():
-            if k not in d:
+            if k not in d or (k == "hcr" and d.get(k) == "127.0.0.1:10095"):
                 d[k] = v
                 changed = True
         if changed:
@@ -516,8 +484,6 @@ except Exception:
 PYEOF
     fi
 }
-
-instalar_multipuerto_auto
 
 # ══════════════════════════════════════════
 # VERIFICACION DE LICENCIA DEALER
