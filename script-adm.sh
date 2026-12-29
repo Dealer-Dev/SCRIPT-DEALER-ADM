@@ -1,11 +1,11 @@
 #!/bin/bash
 # ═══════════════════════════════════════════════════════
-#   SCRIPT DEALER ADM — Gestor de Servicios VPN/SSH
+#   SCRIPT DEALER ADM — Gestor de Servicios VPN
 #   by Dealer • @DealerServices235
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.8"
+SCRIPT_VERSION="1.9"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
