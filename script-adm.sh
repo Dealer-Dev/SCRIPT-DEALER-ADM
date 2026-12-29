@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.4"
+SCRIPT_VERSION="1.5"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -4524,10 +4524,16 @@ menu_dsray() {
 }
 
 cargar_modulo_hcr() {
-    mkdir -p "$HCR_MODULE_DIR"
-    local f
+    mkdir -p "$HCR_MODULE_DIR" /etc/dealer-adm
+    touch "$CONFIG_HCR_DB"
+    local f tmp_file
     for f in hcr-settings.py hcr-manager.sh hcr-audit.sh; do
-        wget -qO "$HCR_MODULE_DIR/$f" "${HCR_REPO_BASE}/${f}" 2>/dev/null || true
+        tmp_file="${HCR_MODULE_DIR}/.${f}.tmp.$$"
+        if wget -qO "$tmp_file" "${HCR_REPO_BASE}/${f}" 2>/dev/null && [ -s "$tmp_file" ]; then
+            mv -f "$tmp_file" "$HCR_MODULE_DIR/$f"
+        else
+            rm -f "$tmp_file"
+        fi
     done
     chmod +x "$HCR_MODULE_DIR/hcr-manager.sh" "$HCR_MODULE_DIR/hcr-audit.sh" 2>/dev/null || true
 }
@@ -4538,43 +4544,116 @@ hcr_estado_activo() {
 
 menu_hcr() {
     cargar_modulo_hcr
+    local mgr="${HCR_MODULE_DIR}/hcr-manager.sh"
+    local audit_sh="${HCR_MODULE_DIR}/hcr-audit.sh"
+    local backend_svc="dealer-hcr-${HCR_BACKEND_PORT:-8880}.service"
+
     while true; do
-        banner; sep
-        echo -e "  ${Y}  MÓDULO HCR${NC}"; sep; echo ""
-        if hcr_estado_activo; then
-            echo -e "  Estado: ${NEON}◆ ON ${NC} | Puertos: ${W}$(paste -sd ',' "$CONFIG_HCR_DB")${NC}"
-        else
-            echo -e "  Estado: ${R}◇ OFF${NC}"
+        clear
+        ACTIVOS=0
+        PUERTOS=""
+        if [ -s "$CONFIG_HCR_DB" ]; then
+            while read -r L_PORT; do
+                L_PORT=$(echo "$L_PORT" | tr -dc '0-9')
+                [ -z "$L_PORT" ] && continue
+                if systemctl is-active --quiet "dealer-multi-${L_PORT}.service" 2>/dev/null || \
+                   systemctl is-active --quiet "dealer-hcr-${L_PORT}.service" 2>/dev/null; then
+                    ((ACTIVOS++))
+                    [ -z "$PUERTOS" ] && PUERTOS="$L_PORT" || PUERTOS="$PUERTOS,$L_PORT"
+                fi
+            done < "$CONFIG_HCR_DB"
         fi
-        echo ""; sep
-        echo -e "  ${W}[1]${NC} Instalar / Agregar puerto HCR"
-        echo -e "  ${W}[2]${NC} Eliminar puerto HCR"
-        echo -e "  ${W}[3]${NC} Auditar servicio HCR"
-        echo -e "  ${W}[4]${NC} Sincronizar archivos /hcr"
-        echo -e "  ${W}[5]${NC} Desinstalar HCR"
-        echo -e "  ${W}[0]${NC} Volver"; sep
-        read -p "  Opción: " H_OPT
-        case "$H_OPT" in
+        [ -z "$PUERTOS" ] && PUERTOS="Ninguno"
+
+        echo -e "\033[0;33m╔═══════════════════════════════════════════════════════════════════════╗\033[0m"
+        echo -e "\033[0;33m║\033[0m      \033[43;30m PANEL DE GESTIÓN HCR OFICIAL \033[0m                     \033[0;33m║\033[0m"
+        echo -e "\033[0;33m╚═══════════════════════════════════════════════════════════════════════╝\033[0m"
+        echo ""
+        echo -e "       \033[1;97mEstado [OK]:\033[0m \033[1;97m${ACTIVOS} activo(s)\033[0m"
+        echo -e "       \033[1;97mPuerto(s):\033[0m   \033[1;97m${PUERTOS}\033[0m"
+        echo ""
+        echo -e "\033[0;33m╞═══════════════════════════════════════════════════════════════════════╡\033[0m"
+        echo -e " \033[1;97m[1]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mInstalar / Re-instalar motor HCR\033[0m"
+        echo -e " \033[1;97m[2]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mAgregar puerto HCR\033[0m"
+        echo -e " \033[1;97m[3]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mListar puertos activos\033[0m"
+        echo -e " \033[1;97m[4]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mReiniciar puerto específico\033[0m"
+        echo -e " \033[1;97m[5]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mEliminar un puerto\033[0m"
+        echo -e " \033[1;97m[6]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mDetener motor HCR\033[0m"
+        echo -e " \033[1;97m[7]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mConfiguración y datos \033[0m"
+        echo -e " \033[1;97m[8]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mReiniciar todos los puertos\033[0m"
+        echo -e " \033[1;97m[9]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mVer logs del motor\033[0m"
+        echo -e "\033[0;33m╞═══════════════════════════════════════════════════════════════════════╡\033[0m"
+        echo -e " \033[1;97m[10]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mDesinstalar TODO\033[0m"
+        echo -e " \033[1;97m[0]\033[0m\033[0;31m\xE2\x9E\xA4\033[0m \033[1;97mVolver al menú principal\033[0m"
+        echo -e "\033[0;33m╚═══════════════════════════════════════════════════════════════════════╝\033[0m"
+        echo ""
+        read -p " Selecciona una opción: " H_OPT
+        case $H_OPT in
             1)
-                read -p "  Puerto HCR: " HP
-                HP=$(echo "$HP" | tr -dc '0-9')
-                [ -n "$HP" ] && bash "$HCR_MODULE_DIR/hcr-manager.sh" install "$HP"
-                sleep 2 ;;
+                cargar_modulo_hcr
+                rm -rf /opt/dealer-hcr
+                bash "$mgr" install "${HCR_BACKEND_PORT:-8880}"
+                read -p " ENTER..." ;;
             2)
-                read -p "  Puerto a eliminar: " HP
+                read -p " Puerto HCR (1-65535): " HP
                 HP=$(echo "$HP" | tr -dc '0-9')
-                [ -n "$HP" ] && bash "$HCR_MODULE_DIR/hcr-manager.sh" remove-port "$HP"
+                if [ -n "$HP" ] && [ "$HP" -ge 1 ] && [ "$HP" -le 65535 ]; then
+                    bash "$mgr" install "$HP"
+                else
+                    echo -e "\n${R}Puerto inválido.${NC}"
+                fi
                 sleep 2 ;;
             3)
-                bash "$HCR_MODULE_DIR/hcr-audit.sh"
-                read -p "  ENTER..." ;;
+                echo ""
+                cat "$CONFIG_HCR_DB" 2>/dev/null || true
+                echo ""
+                systemctl list-units --type=service --no-pager 'dealer-hcr-*.service' 'dealer-multi-*.service' 2>/dev/null || true
+                read -p " ENTER..." ;;
             4)
-                cargar_modulo_hcr
-                echo -e "  ${G}[OK] Módulo HCR actualizado.${NC}"; sleep 1 ;;
+                read -p " Puerto a reiniciar: " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                if [ -n "$HP" ]; then
+                    systemctl restart "dealer-hcr-${HP}.service" 2>/dev/null || true
+                    systemctl restart "dealer-multi-${HP}.service" 2>/dev/null || true
+                    systemctl restart "$backend_svc" 2>/dev/null || true
+                fi
+                sleep 1 ;;
             5)
-                bash "$HCR_MODULE_DIR/hcr-manager.sh" uninstall
+                read -p " Puerto a eliminar: " HP
+                HP=$(echo "$HP" | tr -dc '0-9')
+                [ -n "$HP" ] && bash "$mgr" remove-port "$HP"
                 sleep 2 ;;
+            6)
+                systemctl stop "$backend_svc" 'dealer-hcr-*.service' 2>/dev/null || true
+                echo -e "\n${Y}Motor HCR detenido.${NC}"; sleep 1 ;;
+            7)
+                SRV_IP=$(ip -4 addr show scope global | grep inet | awk '{print $2}' | cut -d/ -f1 | head -1)
+                echo ""
+                echo -e " IP: ${SRV_IP} | Puertos HCR: ${PUERTOS}"
+                [ -f /etc/dealer-adm/hcr/hcr.env ] && cat /etc/dealer-adm/hcr/hcr.env
+                read -p " ENTER..." ;;
+            8)
+                systemctl restart "$backend_svc" 2>/dev/null || true
+                if [ -s "$CONFIG_HCR_DB" ]; then
+                    while read -r L_PORT; do
+                        L_PORT=$(echo "$L_PORT" | tr -dc '0-9')
+                        [ -z "$L_PORT" ] && continue
+                        systemctl restart "dealer-multi-${L_PORT}.service" 2>/dev/null || true
+                    done < "$CONFIG_HCR_DB"
+                fi
+                echo -e "\n${G}Servicios HCR / multipuerto reiniciados.${NC}"; sleep 1 ;;
+            9)
+                if [ -x "$audit_sh" ]; then
+                    bash "$audit_sh"
+                else
+                    journalctl -u "$backend_svc" -u 'dealer-hcr-*.service' -n 50 --no-pager 2>/dev/null || true
+                fi
+                read -p " ENTER..." ;;
+            10)
+                bash "$mgr" uninstall
+                read -p " ENTER..." ;;
             0) break ;;
+            *) echo -e "\n${R}Opción inválida.${NC}"; sleep 1 ;;
         esac
     done
 }
