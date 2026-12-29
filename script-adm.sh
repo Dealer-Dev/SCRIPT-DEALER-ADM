@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.9"
+SCRIPT_VERSION="1.1"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -207,8 +207,12 @@ activar_puerto_compartido() {
     sed -i '/^[[:space:]]*$/d' "$DB_PROTO"
     grep -qx "${PPORT}" "$DB_PROTO" || echo "${PPORT}" >> "$DB_PROTO"
 
-    if [ "$PROTO" = "hcr" ] && [ -f /etc/dealer-adm/public_ports_bhttp.db ]; then
-        sed -i "/^${PPORT}\$/d" /etc/dealer-adm/public_ports_bhttp.db
+    if [ "$PROTO" = "hcr" ]; then
+        for other_db in /etc/dealer-adm/public_ports_bhttp.db /etc/dealer-adm/public_ports_ws.db; do
+            if [ -f "$other_db" ]; then
+                sed -i "/^${PPORT}\$/d" "$other_db"
+            fi
+        done
     fi
 
     systemctl stop "bhttp-${PPORT}" "hcr-${PPORT}" "dealer-hcr-${PPORT}" "ws-proxy-${PPORT}" "dsray-${PPORT}" 2>/dev/null || true
@@ -349,15 +353,20 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
-    # 5. Firma explícita BHTTP (sin pisar puertos registrados en HCR)
-    if peek_data and (b"bhttp" in header_lower or b"bhp1" in header_lower or (peek_data[0] in (0, 1, 2, 3, 4) and not is_hcr_port)):
-        return parse_host_port(routes["bhttp"])
-
-    # 6. Enrutamiento por puerto registrado
+    # 5. Puerto registrado exclusivamente en HCR
     if is_hcr_port and not is_ws_port and not is_bhttp_port:
         return parse_host_port(routes["hcr"])
 
-    if is_dsray_port and not is_ws_port and not is_bhttp_port and not is_hcr_port:
+    # 6. Firma explícita BHTTP (nunca captura puertos HCR)
+    if peek_data and (
+        b"bhttp" in header_lower
+        or b"bhp1" in header_lower
+        or (peek_data[0] in (0, 1, 2, 3, 4) and not is_hcr_port and not is_ws_port)
+    ):
+        return parse_host_port(routes["bhttp"])
+
+    # 7. Enrutamiento por puerto registrado restante
+    if is_dsray_port and not is_ws_port and not is_bhttp_port:
         return parse_host_port(routes["dsray"])
 
     http_verbs = (
@@ -365,10 +374,10 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
         b"post ", b"head ", b"put ", b"options "
     )
     if any(v in header_lower for v in http_verbs):
-        if is_hcr_port and not is_ws_port:
-            return parse_host_port(routes["hcr"])
         if is_ws_port:
             return parse_host_port(routes["ws"])
+        if is_hcr_port:
+            return parse_host_port(routes["hcr"])
         if is_dsray_port:
             return parse_host_port(routes["dsray"])
 
@@ -1842,12 +1851,12 @@ menu_hcr() {
                 read -p " ENTER..." ;;
             8)
                 systemctl is-active --quiet "$backend_svc" 2>/dev/null && systemctl restart "$backend_svc" 2>/dev/null || true
-                if [ -s "$CONFIG_HCR_DB" ]; then
+                if [ -s /etc/dealer-adm/multiport_ports.db ]; then
                     while read -r port_item; do
                         port_item=$(echo "$port_item" | tr -dc '0-9')
                         [ -z "$port_item" ] && continue
                         systemctl restart "dealer-multi-${port_item}.service" 2>/dev/null || true
-                    done < "$CONFIG_HCR_DB"
+                    done < /etc/dealer-adm/multiport_ports.db
                 fi
                 echo -e "\n${G:-}Servicios HCR / multipuerto reiniciados.${NC:-}"; sleep 1 ;;
             9)
