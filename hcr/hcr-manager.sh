@@ -105,13 +105,6 @@ PYEOF
     fi
 }
 
-ensure_backend_unit() {
-    local hcr_opts="$1"
-    if ! systemctl is-active --quiet "dealer-hcr-${BACKEND_PORT}.service" 2>/dev/null; then
-        write_unit "$BACKEND_PORT" "$hcr_opts"
-    fi
-}
-
 is_shared_port_active() {
     local port="$1"
     systemctl is-active --quiet "dealer-multi-${port}.service" 2>/dev/null && return 0
@@ -123,8 +116,12 @@ is_shared_port_active() {
 
 cmd="${1:-menu}"
 case "$cmd" in
+    install-bin)
+        install_binary
+        ;;
     install)
-        port="${2:-8881}"
+        [[ -n "${2:-}" ]] || { echo "Indica un puerto: $0 install <puerto>" >&2; exit 1; }
+        port="$2"
         frame="${HCR_MAX_DOWNLOAD_FRAME:-6144}"
         poll="${HCR_DOWNLOAD_POLL_TIMEOUT:-8s}"
         [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Puerto inválido." >&2; exit 1; }
@@ -134,7 +131,6 @@ case "$cmd" in
         if [[ "$port" == "$BACKEND_PORT" ]]; then
             write_unit "$port" "$hcr_opts"
         elif is_shared_port_active "$port"; then
-            ensure_backend_unit "$hcr_opts"
             sync_multiport_hcr_backend
             systemctl disable --now "dealer-hcr-${port}.service" 2>/dev/null || true
             rm -f "/etc/systemd/system/dealer-hcr-${port}.service"
@@ -176,6 +172,6 @@ case "$cmd" in
         rm -rf "$BIN_DIR" "$STATE_DIR"
         ;;
     menu|*)
-        echo "Uso: $0 {install <puerto>|remove-port <puerto>|audit|uninstall}"
+        echo "Uso: $0 {install-bin|install <puerto>|remove-port <puerto>|audit|uninstall}"
         ;;
 esac
