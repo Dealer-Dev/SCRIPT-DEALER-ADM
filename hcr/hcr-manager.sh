@@ -18,6 +18,13 @@ write_unit() {
     local port="$1"
     local hcr_opts="$2"
     local unit="/etc/systemd/system/dealer-hcr-${port}.service"
+    local cap_lines
+
+    if (( 10#$port < 1024 )); then
+        cap_lines=$'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE'
+    else
+        cap_lines=$'NoNewPrivileges=true\nCapabilityBoundingSet=\nAmbientCapabilities='
+    fi
 
     cat > "$unit" <<EOF
 [Unit]
@@ -36,9 +43,7 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=15s
 UMask=0077
-NoNewPrivileges=true
-CapabilityBoundingSet=
-AmbientCapabilities=
+${cap_lines}
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
