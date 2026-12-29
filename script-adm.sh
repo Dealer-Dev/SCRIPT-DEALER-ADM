@@ -5,7 +5,7 @@
 #   Ubuntu 20/22/24/25 & Debian 10/11/12+
 # ═══════════════════════════════════════════════════════
 
-SCRIPT_VERSION="1.3"
+SCRIPT_VERSION="1.4"
 R='\033[0;31m'
 G='\033[0;32m'
 Y='\033[1;33m'
@@ -353,11 +353,11 @@ def detect_target(peek_data: bytes, routes: dict, local_port: int) -> tuple:
     ):
         return parse_host_port(routes["hcr"])
 
-    # 5. Firma explícita BHTTP
-    if peek_data and (
+    # 5. Firma explícita BHTTP (nunca en puerto exclusivo HCR/WS/DS-Ray)
+    if peek_data and not is_hcr_port and not is_ws_port and not is_dsray_port and (
         b"bhttp" in header_lower
         or b"bhp1" in header_lower
-        or (peek_data[0] in (0, 1, 2, 3, 4) and not is_hcr_port and not is_ws_port)
+        or (peek_data[0] in (0, 1, 2, 3, 4) and is_bhttp_port)
     ):
         return parse_host_port(routes["bhttp"])
 
