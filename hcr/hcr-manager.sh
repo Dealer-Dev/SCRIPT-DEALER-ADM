@@ -8,6 +8,8 @@ BIN_DIR="/opt/dealer-hcr"
 BIN_PATH="$BIN_DIR/hcr-server"
 STATE_DIR="/etc/dealer-adm/hcr"
 PORTS_DB="/etc/dealer-adm/public_ports_hcr.db"
+MULTI_JSON="/etc/dealer-adm/multiport.json"
+BACKEND_PORT="${HCR_BACKEND_PORT:-8880}"
 HCR_URL="${HCR_BINARY_URL:-https://raw.githubusercontent.com/eddyme23/hrc-server/884d19e224a53b6ef8828d7f1bb204d9d7092a69/hcr-server}"
 EXPECTED_SHA="${HCR_EXPECTED_SHA:-68a66ed49750965680315a60ce05260cdbb77c2b86b3a80938844cb4855fa085}"
 
@@ -84,6 +86,41 @@ install_binary() {
     "$BIN_PATH" -version || true
 }
 
+sync_multiport_hcr_backend() {
+    local target_backend="127.0.0.1:${BACKEND_PORT}"
+    if [[ -f "$MULTI_JSON" ]]; then
+        python3 - "$MULTI_JSON" "$target_backend" <<'PYEOF' 2>/dev/null || true
+import json, sys
+path, backend = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and data.get("hcr") != backend:
+        data["hcr"] = backend
+        with open(path, "w") as f:
+            json.dump(data, f, indent=2)
+except Exception:
+    pass
+PYEOF
+    fi
+}
+
+ensure_backend_unit() {
+    local hcr_opts="$1"
+    if ! systemctl is-active --quiet "dealer-hcr-${BACKEND_PORT}.service" 2>/dev/null; then
+        write_unit "$BACKEND_PORT" "$hcr_opts"
+    fi
+}
+
+is_shared_port_active() {
+    local port="$1"
+    systemctl is-active --quiet "dealer-multi-${port}.service" 2>/dev/null && return 0
+    if declare -f activar_puerto_compartido >/dev/null 2>&1; then
+        return 0
+    fi
+    return 1
+}
+
 cmd="${1:-menu}"
 case "$cmd" in
     install)
@@ -93,7 +130,19 @@ case "$cmd" in
         [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Puerto inválido." >&2; exit 1; }
         [[ -x "$BIN_PATH" ]] || install_binary
         hcr_opts=$(HCR_MAX_DOWNLOAD_FRAME="$frame" HCR_DOWNLOAD_POLL_TIMEOUT="$poll" python3 "$HCR_DIR/hcr-settings.py" --binary "$BIN_PATH")
-        write_unit "$port" "$hcr_opts"
+
+        if [[ "$port" == "$BACKEND_PORT" ]]; then
+            write_unit "$port" "$hcr_opts"
+        elif is_shared_port_active "$port"; then
+            ensure_backend_unit "$hcr_opts"
+            sync_multiport_hcr_backend
+            systemctl disable --now "dealer-hcr-${port}.service" 2>/dev/null || true
+            rm -f "/etc/systemd/system/dealer-hcr-${port}.service"
+            systemctl daemon-reload
+        else
+            write_unit "$port" "$hcr_opts"
+        fi
+
         grep -qx "$port" "$PORTS_DB" || echo "$port" >> "$PORTS_DB"
         printf 'HCR_PORT=%s\nHCR_MAX_DOWNLOAD_FRAME=%s\nHCR_DOWNLOAD_POLL_TIMEOUT=%s\n' "$port" "$frame" "$poll" > "$STATE_DIR/hcr.env"
         chmod 600 "$STATE_DIR/hcr.env"
@@ -121,6 +170,9 @@ case "$cmd" in
                 [[ -n "$p" ]] && "$0" remove-port "$p"
             done < "$PORTS_DB"
         fi
+        systemctl disable --now "dealer-hcr-${BACKEND_PORT}.service" 2>/dev/null || true
+        rm -f "/etc/systemd/system/dealer-hcr-${BACKEND_PORT}.service"
+        systemctl daemon-reload
         rm -rf "$BIN_DIR" "$STATE_DIR"
         ;;
     menu|*)
