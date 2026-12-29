@@ -9,7 +9,7 @@ BIN_PATH="$BIN_DIR/hcr-server"
 STATE_DIR="/etc/dealer-adm/hcr"
 PORTS_DB="/etc/dealer-adm/public_ports_hcr.db"
 MULTI_JSON="/etc/dealer-adm/multiport.json"
-BACKEND_PORT="${HCR_BACKEND_PORT:-8880}"
+BACKEND_PORT="${HCR_BACKEND_PORT:-10095}"
 HCR_URL="${HCR_BINARY_URL:-https://raw.githubusercontent.com/eddyme23/hrc-server/884d19e224a53b6ef8828d7f1bb204d9d7092a69/hcr-server}"
 EXPECTED_SHA="${HCR_EXPECTED_SHA:-68a66ed49750965680315a60ce05260cdbb77c2b86b3a80938844cb4855fa085}"
 
@@ -19,10 +19,18 @@ touch "$PORTS_DB"
 write_unit() {
     local port="$1"
     local hcr_opts="$2"
+    local bind_addr="${3:-}"
     local unit="/etc/systemd/system/dealer-hcr-${port}.service"
     local cap_lines
+    local listen_arg
 
-    if (( 10#$port < 1024 )); then
+    if [[ -n "$bind_addr" ]]; then
+        listen_arg="${bind_addr}:${port}"
+    else
+        listen_arg=":${port}"
+    fi
+
+    if [[ -z "$bind_addr" ]] && (( 10#$port < 1024 )); then
         cap_lines=$'CapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE'
     else
         cap_lines=$'NoNewPrivileges=true\nCapabilityBoundingSet=\nAmbientCapabilities='
@@ -40,7 +48,7 @@ StartLimitBurst=3
 Type=exec
 User=root
 WorkingDirectory=${BIN_DIR}
-ExecStart=${BIN_PATH} --listen :${port} --target 127.0.0.1:22 --transport plain ${hcr_opts}
+ExecStart=${BIN_PATH} --listen ${listen_arg} --target 127.0.0.1:22 --transport plain ${hcr_opts}
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=15s
@@ -105,6 +113,14 @@ PYEOF
     fi
 }
 
+ensure_backend() {
+    local hcr_opts="$1"
+    sync_multiport_hcr_backend
+    if ! systemctl is-active --quiet "dealer-hcr-${BACKEND_PORT}.service" 2>/dev/null; then
+        write_unit "$BACKEND_PORT" "$hcr_opts" "127.0.0.1"
+    fi
+}
+
 is_shared_port_active() {
     local port="$1"
     systemctl is-active --quiet "dealer-multi-${port}.service" 2>/dev/null && return 0
@@ -118,6 +134,7 @@ cmd="${1:-menu}"
 case "$cmd" in
     install-bin)
         install_binary
+        sync_multiport_hcr_backend
         ;;
     install)
         [[ -n "${2:-}" ]] || { echo "Indica un puerto: $0 install <puerto>" >&2; exit 1; }
@@ -129,22 +146,29 @@ case "$cmd" in
         hcr_opts=$(HCR_MAX_DOWNLOAD_FRAME="$frame" HCR_DOWNLOAD_POLL_TIMEOUT="$poll" python3 "$HCR_DIR/hcr-settings.py" --binary "$BIN_PATH")
 
         if [[ "$port" == "$BACKEND_PORT" ]]; then
-            write_unit "$port" "$hcr_opts"
-        elif is_shared_port_active "$port"; then
+            write_unit "$port" "$hcr_opts" "127.0.0.1"
             sync_multiport_hcr_backend
+        elif is_shared_port_active "$port"; then
+            ensure_backend "$hcr_opts"
             systemctl disable --now "dealer-hcr-${port}.service" 2>/dev/null || true
             rm -f "/etc/systemd/system/dealer-hcr-${port}.service"
             systemctl daemon-reload
+            grep -qx "$port" "$PORTS_DB" || echo "$port" >> "$PORTS_DB"
+            if declare -f activar_puerto_compartido >/dev/null 2>&1; then
+                activar_puerto_compartido "hcr" "$port"
+            fi
         else
-            write_unit "$port" "$hcr_opts"
+            ensure_backend "$hcr_opts"
+            grep -qx "$port" "$PORTS_DB" || echo "$port" >> "$PORTS_DB"
+            if declare -f activar_puerto_compartido >/dev/null 2>&1; then
+                activar_puerto_compartido "hcr" "$port"
+            else
+                write_unit "$port" "$hcr_opts"
+            fi
         fi
 
-        grep -qx "$port" "$PORTS_DB" || echo "$port" >> "$PORTS_DB"
-        printf 'HCR_PORT=%s\nHCR_MAX_DOWNLOAD_FRAME=%s\nHCR_DOWNLOAD_POLL_TIMEOUT=%s\n' "$port" "$frame" "$poll" > "$STATE_DIR/hcr.env"
+        printf 'HCR_PORT=%s\nHCR_BACKEND_PORT=%s\nHCR_MAX_DOWNLOAD_FRAME=%s\nHCR_DOWNLOAD_POLL_TIMEOUT=%s\n' "$port" "$BACKEND_PORT" "$frame" "$poll" > "$STATE_DIR/hcr.env"
         chmod 600 "$STATE_DIR/hcr.env"
-        if declare -f activar_puerto_compartido >/dev/null 2>&1; then
-            activar_puerto_compartido "hcr" "$port"
-        fi
         ;;
     remove-port)
         port="${2:-}"
