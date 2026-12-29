@@ -21,7 +21,8 @@ def options(binary, existing=None):
     }
     for key, default in defaults.items():
         env_key = "HCR_" + key.upper().replace("-", "_")
-        values[key] = os.environ.get(env_key, old.get("--" + key, default))
+        raw_val = os.environ.get(env_key, old.get("--" + key, default))
+        values[key] = str(raw_val).strip()
 
     frame = values["max-download-frame"]
     if not re.fullmatch(r"[1-9][0-9]{0,5}", frame) or not 1 <= int(frame) <= 262140:
@@ -34,18 +35,20 @@ def options(binary, existing=None):
     def help_output():
         nonlocal help_text
         if help_text is None:
+            if not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+                raise ValueError(f"HCR binary is not executable: {binary}")
             result = subprocess.run(
                 [str(binary), "--help"], capture_output=True, text=True, timeout=10
             )
-            help_text = result.stdout + result.stderr
-            if result.returncode:
+            help_text = (result.stdout or "") + (result.stderr or "")
+            if result.returncode not in (0, 1, 2) or not help_text.strip():
                 raise ValueError("Candidate HCR binary failed --help")
         return help_text
 
     if int(frame) > 16384:
         if os.environ.get("HCR_ALLOW_LARGE_FRAMES") != "YES":
             raise ValueError("Frames above 16384 require HCR_ALLOW_LARGE_FRAMES=YES")
-        limit = re.search(r"frame range: 1-([0-9]+)", help_output())
+        limit = re.search(r"frame range:\s*1-([0-9]+)", help_output(), re.IGNORECASE)
         if not limit or int(frame) > int(limit[1]):
             raise ValueError("Frame exceeds the limit advertised by the candidate binary")
 
@@ -70,7 +73,9 @@ def options(binary, existing=None):
         if value == "0":
             continue
         match = re.fullmatch(r"([1-9][0-9]{0,2})(s|m)", value)
-        seconds = int(match[1]) * (60 if match[2] == "m" else 1) if match else 0
+        if not match:
+            raise ValueError(key + " must be 0 or 10s..5m")
+        seconds = int(match.group(1)) * (60 if match.group(2) == "m" else 1)
         if not 10 <= seconds <= 300:
             raise ValueError(key + " must be 0 or 10s..5m")
         if not re.search(r"(?m)^\s*-{1,2}" + re.escape(key) + r"(?:\s|=|$)", help_output()):
